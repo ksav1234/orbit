@@ -30,6 +30,9 @@ export class AutoMode {
   private config: AutoModeConfig;
   private on: boolean;
   private continuations = 0;
+  /** The planner seen last, and its revision when the user last asked for something. */
+  private planner: Planner | undefined;
+  private planRevisionAtRequest: number | null = null;
   private listeners = new Set<(enabled: boolean) => void>();
 
   constructor(config: AutoModeConfig) {
@@ -95,6 +98,9 @@ export class AutoMode {
 
   resetContinuations(): void {
     this.continuations = 0;
+    // A new request from the user: remember where the plan stood, so a plan
+    // left over from an earlier task cannot drive continuations of this one.
+    this.planRevisionAtRequest = this.planner?.revision ?? null;
   }
 
   get continuationCount(): number {
@@ -110,6 +116,7 @@ export class AutoMode {
    * model's own plan still has open steps, and only up to the configured limit.
    */
   nextContinuation(planner: Planner, reason: TurnEndReason): string | null {
+    this.planner = planner;
     if (!this.on) return null;
     if (reason !== 'complete' && reason !== 'max-iterations') return null;
     if (this.continuations >= this.config.maxContinuations) return null;
@@ -120,6 +127,10 @@ export class AutoMode {
     }
 
     if (planner.isEmpty || planner.isComplete) return null;
+    // Only a plan worked on since the user's latest request is this task's plan.
+    if (this.planRevisionAtRequest !== null && planner.revision === this.planRevisionAtRequest) {
+      return null;
+    }
 
     const next = planner.current.find(
       (step) => step.status === 'active' || step.status === 'pending',

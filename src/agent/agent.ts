@@ -45,6 +45,8 @@ import {
   verifyConfigFor,
 } from './verify.js';
 import { LessonStore, looksLikeStandingCorrection } from './lessons.js';
+import { ProjectFacts, classifyCommand, unavailableReason, type CommandRole } from './facts.js';
+import { SessionMemory } from './memory.js';
 import { OrbitError } from '../util/errors.js';
 import { buildSystemPrompt, PROJECT_INSTRUCTION_FILES } from './prompts.js';
 
@@ -62,6 +64,8 @@ export interface AgentOptions {
   git?: GitState;
   sessions: SessionManager;
   session?: SessionRecord;
+  /** Shared with the memory tools; created here when not supplied. */
+  memory?: SessionMemory;
   providerLabel: string;
   /** Shared usage tracker; one is created if not supplied. */
   usageTracker?: UsageTracker;
@@ -195,9 +199,19 @@ export class Agent {
   private readonly primary: { provider: AIProvider; model: string; label: string };
   /** What this workspace has taught Orbit in earlier sessions. */
   private lessons: LessonStore | undefined;
+  /** How this project is built and checked, learned from commands that ran. */
+  private facts: ProjectFacts | undefined;
+  /** The facts revision the system prompt was last built from. */
+  private factsRendered = -1;
+  /** Pinned instructions and the archive of compacted-away history. */
+  readonly memory: SessionMemory;
+  /** The request being worked on, for choosing which lessons to show. */
+  private currentRequest = '';
 
   /** Set when verification gave up and the turn should be undone. */
   private rollbackRequested = false;
+  private persistChain: Promise<void> = Promise.resolve();
+  private lastPersist = 0;
   /** Whether this turn ran anything that could have changed the workspace. */
   private turnChangedFiles = false;
   private projectInstructions = '';
@@ -240,6 +254,20 @@ export class Agent {
       this.toolHistory = [...options.session.toolHistory];
       Object.assign(this.usage, options.session.usage);
     }
+
+    this.memory = options.memory ?? new SessionMemory();
+    this.context.setArchiver(this.memory.archive);
+    this.attachMemory();
+    // A pin changes what the model must obey, so it takes effect at once.
+    this.memory.pins.onChange(() => this.refreshSystemPrompt());
+  }
+
+  /** Point the archive and pins at the current session. */
+  private attachMemory(): void {
+    this.memory.archive.switchTo(
+      this.options.config.sessions.persist ? this.options.sessions.archiveFile(this.session.id) : null,
+    );
+    this.memory.pins.restore(this.session.pinned);
   }
 
   // ── lifecycle ────────────────────────────────────────────────────────────
@@ -251,6 +279,10 @@ export class Agent {
     if (this.options.config.agent.rememberLessons) {
       this.lessons = LessonStore.create(this.options.sandbox.root);
       await this.lessons.load();
+    }
+    if (this.options.config.agent.rememberFacts) {
+      this.facts = ProjectFacts.create(this.options.sandbox.root);
+      await this.facts.load();
     }
 
     this.refreshSystemPrompt();
@@ -405,7 +437,24 @@ export class Agent {
           this.emit({ type: 'notice', message: `Verifying: ${check.command}` }),
       });
 
-      if (!outcome.ran) return result;
+      // A check killed by the user's cancel did not fail; recording it as a
+      // failure would send the model off to "fix" working code next turn.
+      // Learned even when nothing was usable: "lint does not exist here" is
+      // exactly what the next session should not have to find out again.
+      for (const checked of outcome.outcomes) {
+        if (!checked.passed && !checked.unavailable) continue;
+        const role = verifyRole(checked.check.label, checked.check.command);
+        if (!role) continue;
+        this.facts?.observe({
+          command: checked.check.command,
+          role,
+          status: checked.unavailable ? 'unavailable' : 'works',
+          ...(checked.unavailable ? { note: 'not installed' } : { durationMs: checked.durationMs }),
+          source: 'verify',
+        });
+      }
+
+      if (signal.aborted || !outcome.ran) return result;
       if (outcome.passed) {
         this.emit({ type: 'notice', message: successSummary(outcome, round) });
         return result;
@@ -423,7 +472,7 @@ export class Agent {
       if (round > config.maxRounds) break;
 
       this.context.addSystemNote(failureReport(outcome, round, config.maxRounds));
-      result = await loop.run(signal);
+      result = await loop.run(signal, { announceStart: false, announceEnd: false });
       if (result.reason !== 'complete') return result;
     }
 
@@ -489,32 +538,39 @@ export class Agent {
         }
         return undefined;
       },
-      onSwitch: (to: ProviderChoice) => {
-        // The rest of the session talks to the fallback, so the window, the
-        // session record and the status bar all have to follow it.
-        this.options = {
-          ...this.options,
-          provider: to.provider,
-          model: to.model,
-          providerLabel: to.label,
-        };
-        const window = this.windowFor(to.provider, to.model);
-        this.windowSource = window.source;
-        this.context.setContextWindow(
-          window.tokens,
-          responseReserveFor(window.tokens, this.options.config.agent.maxTokens),
-        );
-        this.session.provider = { id: to.provider.id, label: to.label, model: to.model };
-        this.refreshSystemPrompt();
-      },
+      onSwitch: (to: ProviderChoice) => this.adoptProvider(to),
     };
+  }
+
+  /**
+   * Point the session at another provider. The window, the session record,
+   * the status bar and the system prompt (tool protocol, model name) all have
+   * to follow, in both directions of a failover.
+   */
+  private adoptProvider(to: ProviderChoice): void {
+    this.options = {
+      ...this.options,
+      provider: to.provider,
+      model: to.model,
+      providerLabel: to.label,
+    };
+    const window = this.windowFor(to.provider, to.model);
+    this.windowSource = window.source;
+    this.context.setContextWindow(
+      window.tokens,
+      responseReserveFor(window.tokens, this.options.config.agent.maxTokens),
+    );
+    this.session.provider = { id: to.provider.id, label: to.label, model: to.model };
+    this.refreshSystemPrompt();
   }
 
   // ── hooks ────────────────────────────────────────────────────────────────
 
   /** The turn about to run, 1-based, counted from the user messages so far. */
   private turnNumber(): number {
-    return this.context.messages().filter((message) => message.role === 'user').length;
+    return this.context
+      .entries()
+      .filter((entry) => entry.message.role === 'user' && !entry.generated && !entry.synthetic).length;
   }
 
   /** Facts every hook receives, before the event-specific extras. */
@@ -640,7 +696,9 @@ export class Agent {
         visionAvailable: this.visionAvailable,
         fallbackToolProtocol: !this.toolsAvailable,
         projectInstructions: this.projectInstructions,
-        lessons: this.lessons?.render(this.options.config.agent.lessonTokens),
+        lessons: this.lessons?.render(this.options.config.agent.lessonTokens, this.currentRequest),
+        pinned: this.memory.pins.render(),
+        facts: this.renderFacts(),
       }),
     );
   }
@@ -673,6 +731,15 @@ export class Agent {
       // about this moment, not a rule worth carrying into next week.
       if (looksLikeStandingCorrection(input)) {
         void this.rememberLesson(input, 'correction').catch(() => {});
+        // It holds for this session at once, whatever happens to the lesson.
+        this.memory.pins.add(input, 'auto');
+      }
+
+      // With more lessons than fit, which ones are shown depends on what is
+      // being asked; while they all fit the prompt stays the same.
+      this.currentRequest = input;
+      if (this.lessons && !this.lessons.fitsIn(this.options.config.agent.lessonTokens)) {
+        this.refreshSystemPrompt();
       }
 
       const content: ContentPart[] = [{ type: 'text', text: input }, ...attachments];
@@ -686,12 +753,7 @@ export class Agent {
       if (this.primary && this.options.config.failover.returnToPrimary) {
         if (this.options.provider.id !== this.primary.provider.id) {
           const back = this.primary;
-          this.options = {
-            ...this.options,
-            provider: back.provider,
-            model: back.model,
-            providerLabel: back.label,
-          };
+          this.adoptProvider(back);
           this.emit({
             type: 'notice',
             message: `Back on ${back.label} for this turn.`,
@@ -719,7 +781,7 @@ export class Agent {
           this.createToolContext(signal, progress, limits),
         emit: (event) => this.handleEvent(event),
         summarize: (transcript, signal) => this.summarize(transcript, signal),
-        onToolExecuted: (name, result) => this.recordToolUse(name, result),
+        onToolExecuted: (name, result, args) => this.recordToolUse(name, result, args),
         providerLabel: this.options.providerLabel,
         ...(this.options.hooks ? { hooks: this.hookGateway(this.options.hooks) } : {}),
         ...(this.options.providerFor ? { failover: this.failoverGateway() } : {}),
@@ -727,7 +789,8 @@ export class Agent {
 
       await this.runHooks('turn-start', { turn: this.turnNumber() });
 
-      let result = await loop.run(this.controller.signal);
+      // turn-end is emitted below, once verification is done too.
+      let result = await loop.run(this.controller.signal, { announceEnd: false });
 
       // Check the work, and let the model fix what it broke, before the turn is
       // handed back. Runs only when something was actually changed.
@@ -745,7 +808,14 @@ export class Agent {
         this.emit({ type: 'checkpoint', turn: checkpoint.turn, files: checkpoint.files.length });
       }
 
-      await this.rollbackIfRequested();
+      // Without a checkpoint for this turn, undoLast() would revert the
+      // previous, unrelated turn instead.
+      if (checkpoint) await this.rollbackIfRequested();
+      else this.rollbackRequested = false;
+
+      await this.settleFacts();
+
+      this.emit({ type: 'turn-end', reason: result.reason, iterations: result.iterations });
 
       await this.persist();
       return result;
@@ -766,6 +836,12 @@ export class Agent {
   }
 
   private handleEvent(event: AgentEvent): void {
+    // A new request after the first means a tool batch just finished: save, so
+    // a crash in a long turn does not lose all of it. Throttled, since a
+    // session file can be large.
+    if (event.type === 'request-start' && event.iteration > 1 && Date.now() - this.lastPersist > 5_000) {
+      void this.persist();
+    }
     // Each request reports its own usage, so session totals accumulate here.
     // (The loop's `usage` event is per-turn only.)
     if (event.type === 'turn-usage') {
@@ -777,7 +853,58 @@ export class Agent {
     this.emit(event);
   }
 
-  private recordToolUse(name: string, result: ToolResult): void {
+  /**
+   * Learn from a workflow command the agent ran itself. Only clean outcomes
+   * count: exit 0 means the command works here; "missing script" or "not
+   * installed" means it never will. Anything else is about the code, not the
+   * project.
+   */
+  private learnFromCommand(name: string, result: ToolResult, args: unknown): void {
+    if (!this.facts || name !== 'execute_command') return;
+    const command = (args as { command?: unknown } | undefined)?.command;
+    if (typeof command !== 'string') return;
+    const role = classifyCommand(command);
+    if (!role) return;
+    const exitCode = result.metadata?.exitCode;
+    const durationMs = result.metadata?.durationMs;
+    if (exitCode === 0) {
+      this.facts.observe({
+        command,
+        role,
+        status: 'works',
+        ...(typeof durationMs === 'number' ? { durationMs } : {}),
+        source: 'command',
+      });
+      return;
+    }
+    const reason = unavailableReason(result.display.detail ?? result.content);
+    if (reason) this.facts.observe({ command, role, status: 'unavailable', note: reason, source: 'command' });
+  }
+
+  private renderFacts(): string {
+    if (!this.facts) return '';
+    this.factsRendered = this.facts.revision;
+    return this.facts.render(this.options.config.agent.factTokens);
+  }
+
+  /**
+   * Save what this turn taught, and rebuild the prompt only if the picture
+   * changed — a rebuilt prompt costs a cache miss, so it is not done on every
+   * confirmation of something already known.
+   */
+  private async settleFacts(): Promise<void> {
+    if (!this.facts) return;
+    await this.facts.save();
+    if (this.facts.revision !== this.factsRendered) this.refreshSystemPrompt();
+  }
+
+  /** The project-facts store, for the `/facts` command. */
+  get factStore(): ProjectFacts | undefined {
+    return this.facts;
+  }
+
+  private recordToolUse(name: string, result: ToolResult, args?: unknown): void {
+    this.learnFromCommand(name, result, args);
     this.toolHistory.push({
       name,
       at: new Date().toISOString(),
@@ -839,7 +966,8 @@ export class Agent {
     const registry = new ToolRegistry();
     const allowed = request.tools;
     for (const tool of this.options.registry.list()) {
-      if (tool.name === 'task' || tool.name === 'update_plan') continue;
+      // A sub-agent investigates; pinning rules for the session is the parent's call.
+      if (tool.name === 'task' || tool.name === 'update_plan' || tool.name === 'pin_instruction') continue;
       if (allowed && !allowed.includes(tool.name)) continue;
       registry.register(tool);
     }
@@ -866,7 +994,10 @@ export class Agent {
 
     let toolCalls = 0;
     let lastText = '';
+    let lastError: string | undefined;
     const usage = { promptTokens: 0, completionTokens: 0 };
+    // Its own shell: a `cd` while exploring must not move the parent's.
+    const shellSession = new ShellSession(this.options.sandbox);
 
     const loop = new AgentLoop({
       provider: this.options.provider,
@@ -878,6 +1009,7 @@ export class Agent {
       optimizer: this.optimizer,
       createToolContext: (signal, progress, limits) => ({
         ...this.createToolContext(signal, progress, limits),
+        shellSession,
         // Depth is enforced by omitting `delegate` below the limit.
         delegate: depth < subagents.maxDepth ? (nested) => this.runDelegate(nested) : undefined,
         progress: (message: string) => request.progress(message),
@@ -885,14 +1017,26 @@ export class Agent {
       emit: (event) => {
         if (event.type === 'tool-start') toolCalls += 1;
         if (event.type === 'tool-end') request.progress(event.result.display.summary);
-        if (event.type === 'assistant-message') lastText = event.text;
+        // Narration that accompanies tool calls is replaced by later text, so
+        // the final answer wins.
+        if (event.type === 'assistant-message' && event.text.trim()) lastText = event.text;
+        if (event.type === 'error') lastError = event.error.message;
         if (event.type === 'turn-usage') {
           usage.promptTokens += event.turn.promptTokens;
           usage.completionTokens += event.turn.completionTokens;
+          // Billed like any other request, so it counts towards the session.
+          this.usage.promptTokens += event.turn.promptTokens;
+          this.usage.completionTokens += event.turn.completionTokens;
+          this.usage.totalTokens += event.turn.promptTokens + event.turn.completionTokens;
           this.usageTracker.record(event.turn);
         }
       },
       summarize: (transcript, signal) => this.summarize(transcript, signal),
+      // The same gates as the parent: a hook that vetoes a command for the
+      // parent must veto it for a sub-agent too, and its edits must count
+      // towards verification.
+      onToolExecuted: (name, result, args) => this.recordToolUse(name, result, args),
+      ...(this.options.hooks ? { hooks: this.hookGateway(this.options.hooks) } : {}),
     });
 
     const result = await loop.run(request.signal);
@@ -902,6 +1046,8 @@ export class Agent {
       toolCalls,
       iterations: result.iterations,
       usage,
+      reason: result.reason,
+      ...(lastError ?? result.error ? { error: lastError ?? result.error?.message } : {}),
     };
   }
 
@@ -917,9 +1063,27 @@ export class Agent {
         { role: 'user', content: transcript },
       ],
       temperature: 0,
-      maxTokens: 1200,
+      // Headroom for reasoning models, which otherwise spend it all thinking
+      // and return an empty summary.
+      maxTokens: 3_000,
       signal,
     });
+    if (response.usage) {
+      // A summary request can carry most of a window; it is part of the bill.
+      this.handleEvent({
+        type: 'turn-usage',
+        turn: {
+          at: new Date().toISOString(),
+          model: this.options.model,
+          provider: this.options.providerLabel,
+          promptTokens: response.usage.promptTokens,
+          completionTokens: response.usage.completionTokens,
+          cachedTokens: response.usage.cachedTokens,
+          reasoningTokens: response.usage.reasoningTokens,
+          truncated: response.finishReason === 'length',
+        },
+      });
+    }
     return response.text.trim();
   }
 
@@ -997,14 +1161,23 @@ export class Agent {
 
   // ── persistence ──────────────────────────────────────────────────────────
 
-  async persist(): Promise<void> {
+  /** Saves run one at a time: overlapping writes race on the same file. */
+  persist(): Promise<void> {
+    const run = this.persistChain.then(() => this.persistNow());
+    this.persistChain = run.catch(() => {});
+    return run;
+  }
+
+  private async persistNow(): Promise<void> {
     if (!this.options.config.sessions.persist) return;
+    this.lastPersist = Date.now();
     this.session = {
       ...this.session,
       entries: this.context.history(),
       toolHistory: this.toolHistory,
       usage: { ...this.usage },
       messageCount: this.context.length,
+      pinned: [...this.memory.pins.list()],
       provider: {
         id: this.options.provider.id,
         label: this.options.providerLabel,
@@ -1028,6 +1201,7 @@ export class Agent {
     this.usage.completionTokens = record.usage.completionTokens;
     this.usage.totalTokens = record.usage.totalTokens;
     this.planner.clear();
+    this.attachMemory();
     this.refreshSystemPrompt();
   }
 
@@ -1047,6 +1221,9 @@ export class Agent {
         model: this.options.model,
       },
     });
+    // A fresh session starts with no pins and an empty archive of its own.
+    this.attachMemory();
+    this.refreshSystemPrompt();
   }
 }
 
@@ -1068,4 +1245,10 @@ export function extractPathCandidates(input: string): string[] {
   }
 
   return [...found];
+}
+
+/** The workflow role of a verification check, from its label or its command. */
+function verifyRole(label: string, command: string): CommandRole | null {
+  if (label === 'typecheck' || label === 'test' || label === 'build') return label;
+  return classifyCommand(command);
 }

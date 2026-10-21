@@ -5,7 +5,7 @@ import type { AutoMode } from '../agent/autopilot.js';
 import type { PlanStep } from '../agent/planner.js';
 import type { AgentEvent, TurnEndReason } from '../agent/loop.js';
 import type { ConfigManager } from '../config/manager.js';
-import type { PermissionManager, PermissionChoice, PermissionRequest } from '../permissions/manager.js';
+import type { PermissionManager, PermissionAnswer, PermissionChoice, PermissionRequest } from '../permissions/manager.js';
 import type { Sandbox } from '../permissions/sandbox.js';
 import type { SessionManager } from '../sessions/manager.js';
 import type { ToolRegistry, ToolResult } from '../tools/registry.js';
@@ -159,6 +159,16 @@ const nextId = (prefix: string): string => `${prefix}-${++sequence}`;
 export function App(props: AppProps): React.ReactElement {
   const { agent, theme, registry, sandbox, config, sessions, permissions, autoMode, debug } = props;
   const { exit } = useApp();
+  // A failed save on the way out (disk full, an AV lock on Windows) must still
+  // exit cleanly; an unhandled rejection here would skip session-end teardown.
+  const persistThenExit = useCallback(
+    () =>
+      agent
+        .persist()
+        .catch(() => undefined)
+        .finally(() => exit()),
+    [agent, exit],
+  );
   const { columns, rows, layout } = useTerminalSize();
 
   const animating = Boolean(props.animate && props.showBanner);
@@ -451,15 +461,24 @@ export function App(props: AppProps): React.ReactElement {
 
   // Permission prompts are rendered by this component and resolved by the user.
   useEffect(() => {
-    permissions.setPrompter(async (request) => {
-      const gate = deferred<PermissionChoice>();
+    permissions.setPrompter(async (request, signal) => {
+      const gate = deferred<PermissionAnswer>();
+      let settled = false;
+      // A cancelled turn takes its prompt with it.
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        setPendingPermission(null);
+        gate.resolve({ choice: 'deny' });
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
       setPendingPermission({
         request,
         resolve: (choice, instruction, hunks) => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
           setPendingPermission(null);
-          // "Edit instruction" rejects the operation and tells the model what
-          // the user wants instead, so the turn continues rather than stalling.
-          permissions.setRedirect(choice === 'redirect' ? (instruction ?? null) : null);
           // Rejecting an operation *and saying what you wanted instead* is the
           // most valuable sentence in a session: it is a rule, not a request.
           // Keep it, so the same correction is not needed again next week.
@@ -471,8 +490,6 @@ export function App(props: AppProps): React.ReactElement {
               })
               .catch(() => {});
           }
-          // "Pick changes" approves a subset; the tool narrows itself to it.
-          permissions.setHunkSelection(choice === 'partial' ? (hunks ?? []) : null);
           append({
             kind: 'permission',
             id: nextId('permission'),
@@ -482,7 +499,14 @@ export function App(props: AppProps): React.ReactElement {
               ? { accepted: hunks?.length ?? 0, total: request.hunks?.length ?? 0 }
               : {}),
           });
-          gate.resolve(choice);
+          // "Edit instruction" rejects the operation and tells the model what
+          // the user wants instead; "Pick changes" approves a subset, which the
+          // tool narrows itself to. Both travel on the answer itself.
+          gate.resolve({
+            choice,
+            ...(choice === 'redirect' && instruction ? { instruction } : {}),
+            ...(choice === 'partial' ? { hunks: hunks ?? [] } : {}),
+          });
         },
       });
       return gate.promise;
@@ -531,7 +555,15 @@ export function App(props: AppProps): React.ReactElement {
 
   const runPrompt = useCallback(
     async (text: string) => {
-      const { attachments, notices } = await agent.resolveAttachments(text);
+      // runPrompt is fired and forgotten, so a throw here must not escape.
+      let resolved: Awaited<ReturnType<typeof agent.resolveAttachments>>;
+      try {
+        resolved = await agent.resolveAttachments(text);
+      } catch (error) {
+        reportTurnError(error);
+        return;
+      }
+      const { attachments, notices } = resolved;
 
       append({
         kind: 'user',
@@ -776,7 +808,7 @@ export function App(props: AppProps): React.ReactElement {
         setTranscript([]);
       },
       exit: () => {
-        void agent.persist().finally(() => exit());
+        void persistThenExit();
       },
       switchModel: async (model) => {
         const providerId = config.get().activeProvider;
@@ -829,14 +861,17 @@ export function App(props: AppProps): React.ReactElement {
       compact: async () => {
         setStatus('compacting');
         const before = agent.context.budget(registry.definitions()).used;
-        await agent.context.compact({
-          tools: registry.definitions(),
-          force: true,
-          summarizer: agent.summarizer,
-        });
+        try {
+          await agent.context.compact({
+            tools: registry.definitions(),
+            force: true,
+            summarizer: agent.summarizer,
+          });
+        } finally {
+          setStatus('idle');
+        }
         const after = agent.context.budget(registry.definitions()).used;
         setUsedTokens(after);
-        setStatus('idle');
         notice(
           `Context compacted: ${before.toLocaleString()} → ${after.toLocaleString()} tokens.`,
           'success',
@@ -932,7 +967,7 @@ export function App(props: AppProps): React.ReactElement {
       if (!agent.cancel()) setStatus('idle');
     },
     onExit: () => {
-      void agent.persist().finally(() => exit());
+      void persistThenExit();
     },
     onClearScreen: () => {
       clearScreen();

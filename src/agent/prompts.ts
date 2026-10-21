@@ -22,6 +22,10 @@ export interface PromptContext {
   fallbackToolProtocol: boolean;
   /** Rendered lessons from earlier sessions in this workspace. */
   lessons?: string;
+  /** Standing instructions pinned for this session. */
+  pinned?: string;
+  /** Commands observed to work (or not) in this project. */
+  facts?: string;
   /** Project instruction file contents (ORBIT.md / AGENTS.md), if present. */
   projectInstructions?: string;
 }
@@ -132,6 +136,12 @@ export function buildSystemPrompt(context: PromptContext): string {
   // is not needed every week.
   if (context.lessons) sections.push(context.lessons);
 
+  // How this project is built and checked, so it is not rediscovered each time.
+  if (context.facts) sections.push(context.facts);
+
+  // Kept in the system prompt precisely because compaction never touches it.
+  if (context.pinned) sections.push(context.pinned);
+
   if (context.fallbackToolProtocol) sections.push(FALLBACK_PROTOCOL_INSTRUCTIONS(context.toolNames));
 
   if (context.projectInstructions?.trim()) {
@@ -190,7 +200,9 @@ function gitSection(git: GitState): string {
   if (git.lastCommit) {
     lines.push('', `Last commit: ${git.lastCommit.hash} ${git.lastCommit.subject} (${git.lastCommit.date})`);
   }
-  lines.push('', 'The working tree already has changes. Do not revert or commit them unless asked.');
+  if (git.files.length > 0) {
+    lines.push('', 'The working tree already has changes. Do not revert or commit them unless asked.');
+  }
   return lines.join('\n');
 }
 

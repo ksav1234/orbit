@@ -174,10 +174,17 @@ export class CheckpointManager {
       } else {
         beforeRef = await this.storeBlob(await fs.readFile(absolutePath));
       }
-    } catch {
-      // The file does not exist yet: the change created it, and undoing means
-      // deleting it again.
-      beforeRef = null;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        // The file does not exist yet: the change created it, and undoing means
+        // deleting it again.
+        beforeRef = null;
+      } else {
+        // Locked or unreadable is not "absent": recording null here would make
+        // undo delete the user's file.
+        skipped = `unreadable (${code ?? 'error'})`;
+      }
     }
 
     this.pending.set(relative, {
@@ -355,18 +362,31 @@ export class CheckpointManager {
     const affected = this.checkpoints.slice(index);
     const result: RestoreResult = { restored: [], skipped: [] };
 
-    // Walk oldest-first and keep the first snapshot of each file: that is the
-    // state it had before the earliest turn being undone. Taking the newest
-    // would only rewind one turn's worth of change.
-    const seen = new Set<string>();
+    // Unwind newest-first, each turn restoring its own snapshots, so the oldest
+    // state is what remains. Deduplicating by path instead goes wrong with
+    // moves: a move's destination is touched without being its own entry.
+    const restored = new Set<string>();
+    const skipped = new Map<string, string>();
 
-    for (const checkpoint of affected) {
-      for (const file of checkpoint.files) {
-        if (seen.has(file.path)) continue;
-        seen.add(file.path);
-        await this.restoreFile(file, result);
+    for (const checkpoint of [...affected].reverse()) {
+      // Within a turn, moves first: one deletes its destination, which another
+      // entry in the same turn may need to restore afterwards.
+      const files = [...checkpoint.files].sort(
+        (a, b) => Number(b.kind === 'moved') - Number(a.kind === 'moved'),
+      );
+      for (const file of files) {
+        const step: RestoreResult = { restored: [], skipped: [] };
+        await this.restoreFile(file, step);
+        for (const done of step.restored) {
+          restored.add(done);
+          skipped.delete(done);
+        }
+        for (const skip of step.skipped) skipped.set(skip.path, skip.reason);
       }
     }
+
+    result.restored.push(...restored);
+    for (const [skipPath, reason] of skipped) result.skipped.push({ path: skipPath, reason });
 
     this.checkpoints = this.checkpoints.slice(0, index);
     this.turnCounter = this.checkpoints.at(-1)?.turn ?? 0;
@@ -384,7 +404,8 @@ export class CheckpointManager {
   }
 
   private async restoreFile(file: FileSnapshot, result: RestoreResult): Promise<void> {
-    const absolute = path.join(this.workspaceRoot, file.path);
+    // resolve, not join: files outside the workspace are stored absolute.
+    const absolute = path.resolve(this.workspaceRoot, file.path);
 
     if (file.skipped) {
       result.skipped.push({ path: file.path, reason: `not snapshotted (${file.skipped})` });
@@ -394,7 +415,7 @@ export class CheckpointManager {
     try {
       // A move leaves a file at the destination that has to go back.
       if (file.kind === 'moved' && file.toPath) {
-        await fs.rm(path.join(this.workspaceRoot, file.toPath), { force: true });
+        await fs.rm(path.resolve(this.workspaceRoot, file.toPath), { force: true });
       }
 
       if (file.beforeRef === null) {
@@ -419,7 +440,9 @@ export class CheckpointManager {
 
   private relativize(absolute: string): string {
     const relative = path.relative(this.workspaceRoot, absolute);
-    return relative && !relative.startsWith('..')
+    const outside =
+      relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative);
+    return relative && !outside
       ? relative.split(path.sep).join('/')
       : absolute.split(path.sep).join('/');
   }

@@ -134,3 +134,17 @@ export function isSafeToReplayIntoApproval(input: string, key: Key): boolean {
   if (key.escape) return true;
   return input.toLowerCase() === 'n';
 }
+
+/**
+ * Remove the last character, not the last UTF-16 unit: slicing one unit off
+ * an emoji leaves a lone surrogate that renders as garbage and reaches the
+ * model that way.
+ */
+export function dropLastCodePoint(text: string): string {
+  if (text.length >= 2) {
+    const low = text.charCodeAt(text.length - 1);
+    const high = text.charCodeAt(text.length - 2);
+    if (low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff) return text.slice(0, -2);
+  }
+  return text.slice(0, -1);
+}

@@ -25,6 +25,12 @@ describe('applyEdit', () => {
     expect(result.text).toContain('const b = 3;');
   });
 
+  it('inserts $ sequences in the replacement literally', () => {
+    const result = applyEdit(source, 'const b = 2;', "const b = '$$5 $& $` $1';", false);
+    expect(result.ok).toBe(true);
+    expect(result.text).toContain("const b = '$$5 $& $` $1';");
+  });
+
   it('refuses an ambiguous match unless replace_all is set', () => {
     const result = applyEdit(source, 'const a = 1;', 'const a = 9;', false);
     expect(result.ok).toBe(false);

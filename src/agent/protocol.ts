@@ -1,4 +1,4 @@
-import type { ToolCall } from '../providers/provider.js';
+import type { Message, ToolCall } from '../providers/provider.js';
 
 /**
  * Fallback tool-call protocol for models without native function calling.
@@ -84,4 +84,33 @@ function stripFences(body: string): string {
 
 function makeId(index: number): string {
   return `fallback_${index}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/**
+ * History for a model that has no native tool calling.
+ *
+ * Calls parsed from protocol blocks are stored as structured tool calls, but
+ * sending them back as `tool_calls` and `role: "tool"` messages fails on
+ * endpoints without tool support, and hides from the model the very format
+ * it is meant to keep imitating. Render them back into protocol blocks, with
+ * results as plain user messages.
+ */
+export function toProtocolHistory(messages: Message[]): Message[] {
+  return messages.map((message) => {
+    if (message.role === 'tool') {
+      const content =
+        typeof message.content === 'string'
+          ? message.content
+          : message.content.map((part) => (part.type === 'text' ? part.text : '[image]')).join('\n');
+      return { role: 'user', content: `[Result of ${message.name ?? 'tool'}]\n${content}` };
+    }
+    if (message.role === 'assistant' && message.toolCalls?.length) {
+      const text = typeof message.content === 'string' ? message.content : '';
+      const blocks = message.toolCalls.map(
+        (call) => `<orbit:tool name="${call.name}">\n${JSON.stringify(call.arguments ?? {})}\n</orbit:tool>`,
+      );
+      return { role: 'assistant', content: [text.trim(), ...blocks].filter(Boolean).join('\n\n') };
+    }
+    return message;
+  });
 }

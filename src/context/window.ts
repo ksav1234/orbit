@@ -4,6 +4,7 @@ import type { AIProvider } from '../providers/provider.js';
 import { guessContextWindow } from '../providers/provider.js';
 import { createLogger } from '../util/logger.js';
 import { orbitPaths } from '../util/paths.js';
+import { writeFileAtomic } from '../config/manager.js';
 
 const log = createLogger('context:window');
 
@@ -188,6 +189,8 @@ const cacheKey = (providerId: string, model: string): string => `${providerId}:$
 export class WindowCache {
   private entries: Record<string, CacheEntry>;
   private dirty = false;
+  /** Keys this process wrote or forgot, merged onto the file at save time. */
+  private readonly changed = new Set<string>();
 
   private constructor(
     private readonly file: string,
@@ -237,11 +240,14 @@ export class WindowCache {
       source: resolution.source,
       checkedAt: new Date().toISOString(),
     };
+    this.changed.add(cacheKey(providerId, model));
     this.dirty = true;
   }
 
   recordUnavailable(providerId: string, model: string): void {
-    this.entries[cacheKey(providerId, model)] = { checkedAt: new Date().toISOString() };
+    const key = cacheKey(providerId, model);
+    this.entries[key] = { checkedAt: new Date().toISOString() };
+    this.changed.add(key);
     this.dirty = true;
   }
 
@@ -251,6 +257,7 @@ export class WindowCache {
     for (const key of Object.keys(this.entries)) {
       if (model ? key === cacheKey(providerId, model) : key.startsWith(prefix)) {
         delete this.entries[key];
+        this.changed.add(key);
         this.dirty = true;
       }
     }
@@ -258,10 +265,25 @@ export class WindowCache {
 
   async save(): Promise<void> {
     if (!this.dirty || !this.file) return;
-    const payload: CacheFile = { version: 1, entries: this.entries };
     try {
-      await fs.mkdir(path.dirname(this.file), { recursive: true });
-      await fs.writeFile(this.file, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+      // Another Orbit may have learned about other models since this one
+      // loaded; apply only this process's changes on top of what is there.
+      let disk: Record<string, CacheEntry> = {};
+      try {
+        const parsed = JSON.parse(await fs.readFile(this.file, 'utf8')) as CacheFile;
+        if (parsed && typeof parsed.entries === 'object' && parsed.entries) disk = parsed.entries;
+      } catch {
+        // Missing or corrupt: this process's view is all there is.
+      }
+      for (const key of this.changed) {
+        const entry = this.entries[key];
+        if (entry) disk[key] = entry;
+        else delete disk[key];
+      }
+      const payload: CacheFile = { version: 1, entries: disk };
+      await writeFileAtomic(this.file, JSON.stringify(payload, null, 2) + '\n', 0o644);
+      this.entries = { ...disk };
+      this.changed.clear();
       this.dirty = false;
     } catch (error) {
       log.warn('could not save window cache', { error: String(error) });

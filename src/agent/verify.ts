@@ -161,6 +161,8 @@ export async function runChecks(options: {
       outcomes.push({
         check,
         passed: true,
+        // Not a pass: nothing ran. Without this the summary claimed it passed.
+        unavailable: true,
         output: '',
         durationMs: Date.now() - started,
         timedOut: false,

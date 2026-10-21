@@ -87,6 +87,9 @@ export interface DelegateResult {
   toolCalls: number;
   iterations: number;
   usage?: { promptTokens: number; completionTokens: number };
+  /** How the sub-agent's turn ended; anything but 'complete' is a partial report. */
+  reason?: string;
+  error?: string;
 }
 
 export type DelegateRunner = (request: DelegateRequest) => Promise<DelegateResult>;

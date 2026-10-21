@@ -15,6 +15,12 @@ export interface PlanStep {
 export class Planner {
   private steps: PlanStep[] = [];
   private listeners = new Set<(steps: PlanStep[]) => void>();
+  private version = 0;
+
+  /** Bumped on every change, so callers can tell whether the plan moved. */
+  get revision(): number {
+    return this.version;
+  }
 
   get current(): PlanStep[] {
     return this.steps;
@@ -30,6 +36,7 @@ export class Planner {
 
   set(steps: PlanStep[]): void {
     this.steps = steps;
+    this.version += 1;
     for (const listener of this.listeners) listener(this.steps);
   }
 

@@ -70,11 +70,13 @@ export async function httpErrorFor(response: Response, providerName: string): Pr
   }
   if (status === 429) {
     const retryAfter = response.headers.get('retry-after');
+    const retryAfterMs = parseRetryAfter(retryAfter);
     return new OrbitError(`${providerName} rate limit reached.`, {
       kind: 'rate-limit',
       detail: retryAfter ? `Retry after ${retryAfter}s. ${detail}` : detail,
       hints: ['Wait a moment and retry.', 'Consider a different model or provider.'],
       retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     });
   }
   if (status === 400 || status === 422) {
@@ -85,6 +87,13 @@ export async function httpErrorFor(response: Response, providerName: string): Pr
         'The model may not support tools or images.',
         'Try a different model with: /model',
       ],
+    });
+  }
+  if (status === 408) {
+    return new OrbitError(`${providerName} timed out handling the request.`, {
+      kind: 'network',
+      detail,
+      retryable: true,
     });
   }
   if (status >= 500) {
@@ -100,6 +109,15 @@ export async function httpErrorFor(response: Response, providerName: string): Pr
     kind: 'provider',
     detail,
   });
+}
+
+/** Retry-After is either seconds or an HTTP date. */
+export function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
 }
 
 export async function requestJSON<T>(options: RequestOptions): Promise<T> {
@@ -151,7 +169,7 @@ export async function* parseSSE(
   for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
     if (signal?.aborted) return;
     buffer += decoder.decode(chunk as Uint8Array, { stream: true });
-    buffer = buffer.replace(/\r\n/g, '\n');
+    buffer = buffer.replace(/\r\n?/g, '\n');
 
     let boundary = buffer.indexOf('\n\n');
     while (boundary !== -1) {
@@ -163,7 +181,8 @@ export async function* parseSSE(
     }
   }
 
-  const tail = parseSSEBlock(buffer);
+  buffer += decoder.decode();
+  const tail = parseSSEBlock(buffer.replace(/\r\n?/g, '\n'));
   if (tail) yield tail;
 }
 

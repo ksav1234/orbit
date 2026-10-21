@@ -21,9 +21,9 @@ export function formatBytes(bytes: number): string {
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`;
   if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
-  return `${minutes}m ${seconds}s`;
+  // Round once, then split: rounding the remainder alone prints `1m 60s`.
+  const total = Math.round(ms / 1000);
+  return `${Math.floor(total / 60)}m ${total % 60}s`;
 }
 
 export function formatRelativeTime(iso: string): string {
@@ -80,11 +80,23 @@ export function clampLines(text: string, head: number, tail = 0): LineClamp {
 /** Truncate by characters, keeping the head and tail of the content. */
 export function clampChars(text: string, max: number): { text: string; truncated: boolean } {
   if (text.length <= max) return { text, truncated: false };
-  const head = Math.floor(max * 0.7);
-  const tail = Math.max(0, max - head - 40);
+  let head = Math.floor(max * 0.7);
+  let tail = Math.max(0, max - head - 40);
+  // Never cut between the halves of a surrogate pair: a lone surrogate is
+  // invalid text by the time it reaches a provider.
+  if (isHighSurrogate(text.charCodeAt(head - 1))) head -= 1;
+  if (tail > 0 && isLowSurrogate(text.charCodeAt(text.length - tail))) tail -= 1;
   const omitted = text.length - head - tail;
   const middle = `\n\n... ${omitted.toLocaleString()} characters omitted ...\n\n`;
   return { text: text.slice(0, head) + middle + (tail > 0 ? text.slice(-tail) : ''), truncated: true };
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 export function pluralize(n: number, singular: string, plural = `${singular}s`): string {

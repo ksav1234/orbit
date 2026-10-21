@@ -88,7 +88,12 @@ export async function retry<T>(fn: () => Promise<T>, options: RetryOptions = {})
       if (options.signal?.aborted) throw error;
       const retryable = options.shouldRetry ? options.shouldRetry(error, attempt) : true;
       if (!retryable || attempt === attempts) throw error;
-      const delay = Math.min(max, base * 2 ** (attempt - 1)) * (0.7 + Math.random() * 0.6);
+      let delay = Math.min(max, base * 2 ** (attempt - 1)) * (0.7 + Math.random() * 0.6);
+      // Honour the server's own Retry-After, within reason: retrying sooner
+      // only burns the remaining attempts against the same limit.
+      if (error instanceof OrbitError && error.retryAfterMs !== undefined) {
+        delay = Math.max(delay, Math.min(error.retryAfterMs, 60_000));
+      }
       options.onRetry?.(error, attempt, delay);
       await sleep(delay, options.signal);
     }

@@ -26,6 +26,8 @@ export interface ToolCall {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  /** Opaque provider token that must be echoed back with the call (Gemini thoughtSignature). */
+  signature?: string;
 }
 
 export interface Message {
@@ -37,6 +39,8 @@ export interface Message {
   toolCallId?: string;
   /** Tool name, carried for providers that require it on tool results. */
   name?: string;
+  /** The model's reasoning on an assistant message, for providers that need it replayed. */
+  reasoning?: string;
 }
 
 /** JSON Schema subset used for tool parameters. */

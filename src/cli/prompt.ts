@@ -1,6 +1,7 @@
 import readline from 'node:readline';
 import { Writable } from 'node:stream';
 import { Chalk } from 'chalk';
+import { CancelledError } from '../util/errors.js';
 import { detectColorSupport } from '../ui/theme.js';
 
 const paint = new Chalk({ level: detectColorSupport() ? 1 : 0 });
@@ -24,54 +25,118 @@ export function printError(line: string): void {
   process.stderr.write(`${line}\n`);
 }
 
-function createInterface(): readline.Interface {
-  return readline.createInterface({ input: process.stdin, output: process.stdout });
+/**
+ * Every question in a run reads through one line reader.
+ *
+ * A fresh readline per question loses piped answers: the first interface reads
+ * the whole buffered chunk (`printf '1\nkey\n' | orbit provider add`), answers
+ * its one question and closes, and the remaining lines go with it. One shared
+ * reader with a queue keeps every line for the question that wants it.
+ *
+ * On a terminal the reader is closed after each answer, as before, so nothing
+ * holds stdin in line mode when the interactive UI takes over.
+ */
+class LineReader {
+  private rl: readline.Interface | null = null;
+  private readonly lines: string[] = [];
+  private waiting: { resolve: (line: string) => void; reject: (error: unknown) => void } | null = null;
+  private ended = false;
+  /** Suppresses readline's echo while a secret is typed. */
+  muted = false;
+
+  private open(): readline.Interface {
+    if (this.rl) return this.rl;
+    const output = new Writable({
+      write: (chunk, _encoding, callback) => {
+        if (!this.muted) process.stdout.write(chunk);
+        callback();
+      },
+    });
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output,
+      terminal: Boolean(process.stdin.isTTY),
+    });
+    rl.on('line', (line) => {
+      if (this.waiting) {
+        const { resolve } = this.waiting;
+        this.waiting = null;
+        resolve(line);
+      } else {
+        this.lines.push(line);
+      }
+    });
+    rl.on('SIGINT', () => {
+      process.stdout.write('\n');
+      this.fail();
+      rl.close();
+    });
+    rl.on('close', () => {
+      this.rl = null;
+      // End of piped input; a terminal close is our own doing after an answer.
+      if (!process.stdin.isTTY) this.ended = true;
+      this.fail();
+    });
+    this.rl = rl;
+    return rl;
+  }
+
+  private fail(): void {
+    if (!this.waiting) return;
+    const { reject } = this.waiting;
+    this.waiting = null;
+    reject(new CancelledError('Input cancelled'));
+  }
+
+  /**
+   * Write the prompt and wait for one line. Ctrl+C or end of input rejects
+   * instead of leaving the promise pending forever, which would let the
+   * process drain and exit 0.
+   */
+  async question(text: string): Promise<string> {
+    const queued = this.lines.shift();
+    if (queued !== undefined) {
+      process.stdout.write(text);
+      if (!process.stdin.isTTY) process.stdout.write('\n');
+      return queued;
+    }
+    if (this.ended) throw new CancelledError('Input cancelled');
+
+    const rl = this.open();
+    rl.resume();
+    rl.setPrompt(text);
+    rl.prompt();
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        this.waiting = { resolve, reject };
+      });
+    } finally {
+      if (process.stdin.isTTY) rl.close();
+      else if (this.rl) rl.pause();
+    }
+  }
 }
 
-export async function ask(question: string, defaultValue?: string): Promise<string> {
-  const rl = createInterface();
+const reader = new LineReader();
+
+export async function ask(prompt: string, defaultValue?: string): Promise<string> {
   const suffix = defaultValue ? ui.dim(` (${defaultValue})`) : '';
-  try {
-    const answer = await new Promise<string>((resolve) => {
-      rl.question(`${question}${suffix}: `, resolve);
-    });
-    return answer.trim() || defaultValue || '';
-  } finally {
-    rl.close();
-  }
+  const answer = await reader.question(`${prompt}${suffix}: `);
+  return answer.trim() || defaultValue || '';
 }
 
 /**
  * Read a secret without echoing it. The key is never printed, logged, or
  * written to the shell history by Orbit.
  */
-export async function askSecret(question: string): Promise<string> {
-  let muted = false;
-  const mutedOutput = new Writable({
-    write(chunk, _encoding, callback) {
-      if (!muted) process.stdout.write(chunk);
-      callback();
-    },
-  });
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: mutedOutput,
-    terminal: true,
-  });
-
+export async function askSecret(prompt: string): Promise<string> {
+  process.stdout.write(`${prompt}: `);
+  reader.muted = true;
   try {
-    const answer = await new Promise<string>((resolve) => {
-      rl.question(`${question}: `, (value) => {
-        muted = false;
-        process.stdout.write('\n');
-        resolve(value);
-      });
-      muted = true;
-    });
-    return answer.trim();
+    return (await reader.question('')).trim();
   } finally {
-    rl.close();
+    reader.muted = false;
+    process.stdout.write('\n');
   }
 }
 

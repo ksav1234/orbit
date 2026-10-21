@@ -7,6 +7,8 @@ import { sessionId as makeSessionId, slugify } from '../util/id.js';
 import { createLogger } from '../util/logger.js';
 import type { ContextEntry } from '../context/manager.js';
 import type { Usage } from '../providers/provider.js';
+import type { Pin } from '../agent/memory.js';
+import { HistoryArchive } from '../context/archive.js';
 
 const log = createLogger('sessions');
 
@@ -30,6 +32,8 @@ export interface SessionRecord {
   toolHistory: ToolHistoryEntry[];
   usage: Usage;
   messageCount: number;
+  /** Standing instructions pinned for this session. */
+  pinned?: Pin[];
 }
 
 export interface SessionSummary {
@@ -61,6 +65,15 @@ const RecordSchema = z.object({
     })
     .default({ promptTokens: 0, completionTokens: 0, totalTokens: 0 }),
   messageCount: z.number().default(0),
+  pinned: z
+    .array(
+      z.object({
+        text: z.string(),
+        at: z.string().default(''),
+        source: z.enum(['user', 'auto', 'model']).default('user'),
+      }),
+    )
+    .default([]),
 });
 
 export class SessionManager {
@@ -114,9 +127,12 @@ export class SessionManager {
 
   /** Accepts a full id, a filename, or a unique prefix. */
   async load(idOrPrefix: string): Promise<SessionRecord | null> {
-    const direct = path.join(this.dir, `${idOrPrefix.replace(/\.json$/, '')}.json`);
-    const record = await this.readRecord(direct);
-    if (record) return record;
+    const id = idOrPrefix.replace(/\.json$/, '');
+    // Only a plain id may become a path; "../x" must not read outside the store.
+    if (isSafeId(id)) {
+      const record = await this.readRecord(path.join(this.dir, `${id}.json`));
+      if (record) return record;
+    }
 
     const summaries = await this.list();
     const matches = summaries.filter((s) => s.id.startsWith(idOrPrefix) || s.title.includes(idOrPrefix));
@@ -124,9 +140,12 @@ export class SessionManager {
     if (matches.length > 1) {
       const exact = matches.find((s) => s.id === idOrPrefix);
       if (!exact) {
+        // Opening an arbitrary one of several matches would resume the wrong
+        // conversation without a word; better to say nothing matched.
         log.warn('ambiguous session id', { idOrPrefix, matches: matches.length });
+        return null;
       }
-      return this.readRecord((exact ?? matches[0]!).file);
+      return this.readRecord(exact.file);
     }
     return this.readRecord(matches[0]!.file);
   }
@@ -139,6 +158,7 @@ export class SessionManager {
 
   async save(record: SessionRecord): Promise<string> {
     await ensureOrbitHome();
+    if (!isSafeId(record.id)) throw new Error(`Refusing to save a session with an unsafe id: ${record.id}`);
     const file = path.join(this.dir, `${record.id}.json`);
     const serializable: SessionRecord = {
       ...record,
@@ -149,10 +169,22 @@ export class SessionManager {
     return file;
   }
 
+  /** Where a session's compacted-away history is kept. */
+  archiveFile(id: string): string {
+    return HistoryArchive.fileFor(this.dir, id);
+  }
+
+  private async removeArchive(id: string): Promise<void> {
+    if (!isSafeId(id)) return;
+    await fs.rm(this.archiveFile(id), { force: true }).catch(() => {});
+  }
+
   async delete(id: string): Promise<boolean> {
+    if (!isSafeId(id)) return false;
     const file = path.join(this.dir, `${id}.json`);
     try {
       await fs.unlink(file);
+      await this.removeArchive(id);
       return true;
     } catch {
       return false;
@@ -165,6 +197,7 @@ export class SessionManager {
     for (const summary of summaries) {
       try {
         await fs.unlink(summary.file);
+        await this.removeArchive(summary.id);
         removed++;
       } catch {
         // Ignore files that vanished between listing and deletion.
@@ -180,6 +213,7 @@ export class SessionManager {
     for (const session of excess) {
       try {
         await fs.unlink(session.file);
+        await this.removeArchive(session.id);
       } catch {
         // Best effort.
       }
@@ -233,4 +267,9 @@ export function titleFromPrompt(prompt: string, fallback: string): string {
 
 export function describeSession(summary: SessionSummary): string {
   return `${summary.id}  ${summary.model}  ${tildify(summary.workspace)}  ${summary.messageCount} messages`;
+}
+
+/** Ids become file names, so only plain names are accepted. */
+function isSafeId(id: string): boolean {
+  return /^[\w.-]+$/.test(id) && !id.includes('..');
 }

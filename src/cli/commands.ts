@@ -973,7 +973,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
         return;
       }
 
-      const [verb, ...rest] = args.trim().split(/" + B + B + "s+/);
+      const [verb, ...rest] = args.trim().split(/\s+/);
       const remainder = rest.join(' ').trim();
 
       if (verb === 'add' && remainder) {
@@ -984,6 +984,8 @@ export const SLASH_COMMANDS: SlashCommand[] = [
       if (verb === 'forget' && remainder) {
         const removed = store.remove(Number.parseInt(remainder, 10));
         await store.save();
+        // Otherwise the forgotten lesson stays in the prompt until something else refreshes it.
+        context.agent.refreshSystemPrompt();
         context.notice(
           removed ? `Forgot: ${removed.text}` : `No lesson ${remainder}.`,
           removed ? 'success' : 'warning',
@@ -993,6 +995,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
       if (verb === 'clear') {
         const count = store.clear();
         await store.save();
+        context.agent.refreshSystemPrompt();
         context.notice(`Forgot ${pluralize(count, 'lesson')}.`, 'success');
         return;
       }
@@ -1006,7 +1009,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
             'Nothing remembered for this workspace yet. When you reject an operation',
             'and say what you wanted instead, that instruction is kept. You can also',
             'add one directly with `/lessons add <text>`.',
-          ].join('" + B + "n'),
+          ].join('\n'),
         );
         return;
       }
@@ -1022,7 +1025,120 @@ export const SLASH_COMMANDS: SlashCommand[] = [
           ...rows,
           '```',
           '_Forget one with_ `/lessons forget <n>`_, all with_ `/lessons clear`_._',
-        ].join('" + B + "n'),
+        ].join('\n'),
+      );
+    },
+  },
+  {
+    name: 'pin',
+    description: 'Pin a standing instruction for this session, kept through any compaction',
+    usage: '<instruction> | list | remove <n> | clear',
+    async run(args, context) {
+      const pins = context.agent.memory.pins;
+      const [verb, ...rest] = args.trim().split(/\s+/);
+      const remainder = rest.join(' ').trim();
+
+      if (verb === 'remove' && remainder) {
+        const removed = pins.remove(Number.parseInt(remainder, 10));
+        context.notice(
+          removed ? `Unpinned: ${removed.text}` : `No pinned instruction ${remainder}.`,
+          removed ? 'success' : 'warning',
+        );
+        return;
+      }
+      if (verb === 'clear' && !remainder) {
+        context.notice(`Unpinned ${pluralize(pins.clear(), 'instruction')}.`, 'success');
+        return;
+      }
+      if (args.trim() && verb !== 'list') {
+        const result = pins.add(args, 'user');
+        if ('refused' in result) context.notice(`Not pinned: ${result.refused}.`, 'warning');
+        else context.notice(`Pinned for this session: ${result.pin.text}`, 'success');
+        return;
+      }
+
+      const list = pins.list();
+      if (list.length === 0) {
+        context.print(
+          [
+            '**Pinned instructions**',
+            '',
+            'Nothing pinned in this session. Pinned instructions stay in force through',
+            'any amount of compaction. Add one with `/pin <instruction>`; rules you',
+            'state as "always…" or "never…" are pinned for you.',
+          ].join('\n'),
+        );
+        return;
+      }
+      const label = { user: '', auto: '   (from what you said)', model: '   (pinned by Orbit)' };
+      context.print(
+        [
+          `**Pinned instructions** — ${pluralize(list.length, 'instruction')} in force`,
+          '```',
+          ...list.map((pin, index) => `  ${String(index + 1).padStart(2)}. ${pin.text}${label[pin.source]}`),
+          '```',
+          '_Remove one with_ `/pin remove <n>`_, all with_ `/pin clear`_._',
+        ].join('\n'),
+      );
+    },
+  },
+  {
+    name: 'facts',
+    description: 'What Orbit has learned about how this project is built and checked',
+    usage: '[forget <n> | clear]',
+    async run(args, context) {
+      const store = context.agent.factStore;
+      if (!store) {
+        context.notice('Learning project facts is switched off (agent.rememberFacts).', 'warning');
+        return;
+      }
+      const [verb, ...rest] = args.trim().split(/\s+/);
+      const remainder = rest.join(' ').trim();
+
+      if (verb === 'forget' && remainder) {
+        const removed = store.remove(Number.parseInt(remainder, 10));
+        await store.save();
+        context.agent.refreshSystemPrompt();
+        context.notice(
+          removed ? `Forgot: ${removed.command}` : `No fact ${remainder}.`,
+          removed ? 'success' : 'warning',
+        );
+        return;
+      }
+      if (verb === 'clear') {
+        const count = store.clear();
+        await store.save();
+        context.agent.refreshSystemPrompt();
+        context.notice(`Forgot ${pluralize(count, 'fact')}.`, 'success');
+        return;
+      }
+
+      const facts = store.list();
+      if (facts.length === 0) {
+        context.print(
+          [
+            '**Project facts**',
+            '',
+            'Nothing learned for this workspace yet. When Orbit runs a test, type-check,',
+            'lint or build command — itself, or while verifying its work — it remembers',
+            'which ones work here and which do not exist.',
+          ].join('\n'),
+        );
+        return;
+      }
+      const rows = facts.map((fact, index) => {
+        const outcome = fact.status === 'works' ? 'works' : `unavailable${fact.note ? ` (${fact.note})` : ''}`;
+        const seen = fact.confirmations > 1 ? `, seen ${fact.confirmations}×` : '';
+        return `  ${String(index + 1).padStart(2)}. ${fact.role.padEnd(9)} ${fact.command}  — ${outcome}${seen}`;
+      });
+      context.print(
+        [
+          `**Project facts** — ${pluralize(facts.length, 'command')} known here`,
+          '```',
+          ...rows,
+          '```',
+          '_Forget one with_ `/facts forget <n>`_, all with_ `/facts clear`_._',
+        ].join('\n'),
       );
     },
   },

@@ -19,6 +19,11 @@ export interface ContextEntry {
   generated?: boolean;
   /** Tool results already reduced in size. */
   compressed?: boolean;
+  /**
+   * On a compaction summary: the user's instructions it carried verbatim, so
+   * the next compaction can carry them forward instead of losing them.
+   */
+  instructions?: string[];
   timestamp: string;
 }
 
@@ -34,14 +39,32 @@ export interface CompressionResult {
  */
 export function compressToolResults(
   entries: ContextEntry[],
-  options: { keepRecent?: number; maxChars?: number } = {},
+  options: {
+    keepRecent?: number;
+    maxChars?: number;
+    /** The full text is kept in the history archive; say so in the stub. */
+    archived?: boolean;
+  } = {},
 ): CompressionResult {
   const keepRecent = options.keepRecent ?? 6;
   const maxChars = options.maxChars ?? 600;
 
+  // Results the model has not yet seen (after the last assistant message)
+  // are never shrunk: it would re-run the tools to get them back.
+  let lastAssistant = entries.length;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]!.message.role === 'assistant') {
+      lastAssistant = i;
+      break;
+    }
+  }
+
   const toolIndices = entries
     .map((entry, index) => ({ entry, index }))
-    .filter(({ entry }) => entry.message.role === 'tool' && !entry.compressed);
+    .filter(
+      ({ entry, index }) =>
+        entry.message.role === 'tool' && !entry.compressed && index < lastAssistant,
+    );
 
   const compressible = toolIndices.slice(0, Math.max(0, toolIndices.length - keepRecent));
   if (compressible.length === 0) {
@@ -50,26 +73,33 @@ export function compressToolResults(
 
   const next = [...entries];
   let saved = 0;
+  let count = 0;
 
   for (const { entry, index } of compressible) {
     const content = typeof entry.message.content === 'string' ? entry.message.content : '';
     if (content.length <= maxChars) continue;
 
     const clamped = clampChars(content, maxChars);
+    // Tell the model the rest is recoverable, and how, so it recalls the
+    // exact text instead of re-running the tool or guessing.
+    const text = options.archived
+      ? `${clamped.text}\n[Shortened to save context. Full output archived as id ${entry.id}; use the recall tool with that id to read it.]`
+      : clamped.text;
     const replacement: ContextEntry = {
       ...entry,
-      message: { ...entry.message, content: clamped.text },
-      tokens: estimateTokens(clamped.text) + 4,
+      message: { ...entry.message, content: text },
+      tokens: estimateTokens(text) + 4,
       compressed: true,
     };
     saved += entry.tokens - replacement.tokens;
     next[index] = replacement;
+    count += 1;
   }
 
   return {
     entries: next,
     savedTokens: Math.max(0, saved),
-    compressedCount: compressible.length,
+    compressedCount: count,
   };
 }
 
@@ -85,6 +115,8 @@ export interface SummarizeOptions {
    * Set to 0 to summarise everything, which is what the agent used to do.
    */
   instructionTokens?: number;
+  /** The summarised messages are kept word-for-word in the history archive. */
+  archived?: boolean;
 }
 
 export interface SummarizeResult {
@@ -125,12 +157,19 @@ export function preservedInstructions(
     (entry) => entry.message.role === 'user' && !entry.synthetic && !entry.generated,
   );
 
+  // Instructions an earlier summary carried forward come first (oldest), so
+  // a second compaction does not silently drop what the first one kept.
+  const texts = [
+    ...entries.flatMap((entry) => (entry.synthetic ? (entry.instructions ?? []) : [])),
+    ...candidates.map((entry) => messageText(entry.message).trim()),
+  ];
+
   const kept: string[] = [];
   let used = 0;
   let dropped = 0;
 
-  for (let i = candidates.length - 1; i >= 0; i--) {
-    const text = messageText(candidates[i]!.message).trim();
+  for (let i = texts.length - 1; i >= 0; i--) {
+    const text = texts[i]!;
     if (!text) continue;
 
     // A single enormous paste is not an instruction worth quoting in full.
@@ -171,17 +210,30 @@ export async function summarizeOlderTurns(
   const recent = entries.slice(boundary);
   const droppedTokens = older.reduce((sum, entry) => sum + entry.tokens, 0);
 
+  // Folding only a previous summary plus a couple of entries costs a model
+  // call and degrades the summary further for almost no gain.
+  if (older.filter((entry) => !entry.synthetic).length < 3) {
+    return { entries, summary: null, removedCount: 0, savedTokens: 0 };
+  }
+
+  const unchanged = { entries, summary: null, removedCount: 0, savedTokens: 0 };
   const transcript = renderTranscript(older);
   let summary: string;
   if (options.summarizer) {
     try {
-      summary = await options.summarizer(transcript, options.signal);
+      summary = (await options.summarizer(transcript, options.signal)).trim();
     } catch {
-      summary = outlineTranscript(older);
+      // A cancelled turn must not irreversibly swap history for an outline.
+      if (options.signal?.aborted) return unchanged;
+      summary = '';
     }
+    // An empty reply (a reasoning model that spent its budget thinking) is a
+    // failure, not a summary.
+    if (!summary) summary = outlineTranscript(older);
   } else {
     summary = outlineTranscript(older);
   }
+  if (options.signal?.aborted) return unchanged;
 
   // The summary says what happened; these say what was asked for. Losing the
   // second is what makes a long session look like the agent forgot.
@@ -192,6 +244,12 @@ export async function summarizeOlderTurns(
     '',
     summary,
   ];
+  if (options.archived) {
+    sections.push(
+      '',
+      '[The earlier messages themselves are archived word-for-word. When an exact detail matters — a decision, an error message, a file\'s old contents — search them with the recall tool rather than guessing from this summary.]',
+    );
+  }
 
   if (instructions.kept.length > 0) {
     sections.push(
@@ -218,6 +276,7 @@ export async function summarizeOlderTurns(
     message: summaryMessage,
     tokens: estimateMessageTokens(summaryMessage),
     synthetic: true,
+    instructions: instructions.kept,
     timestamp: new Date().toISOString(),
   };
 
@@ -237,7 +296,15 @@ export function findSafeBoundary(entries: ContextEntry[], desired: number): numb
   let index = Math.min(Math.max(desired, 0), entries.length);
 
   // Move forward past any orphaned tool results.
+  const start = index;
   while (index < entries.length && entries[index]?.message.role === 'tool') index++;
+
+  // Reaching the end would summarise the batch the model is working on;
+  // step back before the call that produced those results instead.
+  if (index >= entries.length && start < entries.length) {
+    index = start;
+    while (index > 0 && entries[index - 1]?.message.role === 'tool') index--;
+  }
 
   // If the entry just before the boundary requested tools, keep it with them.
   const previous = entries[index - 1];
@@ -259,6 +326,9 @@ export function renderTranscript(entries: ContextEntry[]): string {
         const calls = message.toolCalls.map((c) => `${c.name}(${JSON.stringify(c.arguments).slice(0, 200)})`).join(', ');
         return `ASSISTANT: ${content}\nCALLED: ${calls}`;
       }
+      // A previous summary is already dense; clipping it loses the history it holds.
+      if (entry.synthetic) return `EARLIER SUMMARY:
+${content}`;
       return `${message.role.toUpperCase()}: ${clampChars(content, 1500).text}`;
     })
     .join('\n\n');
@@ -270,8 +340,14 @@ export function outlineTranscript(entries: ContextEntry[]): string {
   const toolUses = new Map<string, number>();
   const filesTouched = new Set<string>();
 
+  const earlier: string[] = [];
   for (const entry of entries) {
     const { message } = entry;
+    if (entry.synthetic && typeof message.content === 'string') {
+      // Carry the previous summary forward rather than discarding it.
+      earlier.push(clampChars(message.content, 4_000).text);
+      continue;
+    }
     if (message.role === 'user' && typeof message.content === 'string') {
       const first = message.content.split('\n').find((line) => line.trim());
       if (first && !first.startsWith('[Summary of earlier')) requests.push(clampChars(first, 200).text);
@@ -284,6 +360,7 @@ export function outlineTranscript(entries: ContextEntry[]): string {
   }
 
   const lines: string[] = [];
+  if (earlier.length) lines.push('Earlier summary:', ...earlier, '');
   if (requests.length) {
     lines.push('User requests in this period:');
     lines.push(...requests.slice(-8).map((r) => `- ${r}`));

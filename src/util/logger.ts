@@ -44,14 +44,14 @@ export function logFilePath(): string | null {
 function write(level: LogLevel, scope: string, message: string, data?: unknown): void {
   if (!state.enabled || !state.stream) return;
   if (LEVELS[level] < LEVELS[state.level]) return;
-  const entry: Record<string, unknown> = {
-    t: new Date().toISOString(),
-    level,
-    scope,
-    msg: redact(message),
-  };
-  if (data !== undefined) entry.data = redactValue(data);
   try {
+    const entry: Record<string, unknown> = {
+      t: new Date().toISOString(),
+      level,
+      scope,
+      msg: redact(message),
+    };
+    if (data !== undefined) entry.data = redactValue(data);
     state.stream.write(JSON.stringify(entry) + '\n');
   } catch {
     // Logging must never break the app.

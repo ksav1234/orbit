@@ -5,13 +5,15 @@ import { z } from 'zod';
 import { defineTool, toolError, toolOk, type Tool, type ToolContext, type ToolResult } from './registry.js';
 import { targetForFile } from '../permissions/manager.js';
 import { SandboxError } from '../util/errors.js';
-import { applyEol, detectEol, normalizeEol, unifiedDiff } from '../util/diff.js';
+import { isSensitivePath } from '../permissions/sandbox.js';
+import { normalizeEol, restoreEol, unifiedDiff } from '../util/diff.js';
 import { applyHunks, splitHunks } from '../util/hunks.js';
 import { staleWriteMessage } from './tracker.js';
 import { clampChars, formatBytes, pluralize } from '../util/format.js';
 
 const MAX_TREE_ENTRIES = 400;
 const BINARY_SNIFF_BYTES = 8192;
+const MAX_READ_BYTES = 50 * 1024 * 1024;
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 
@@ -34,7 +36,7 @@ export const listFilesTool: Tool = defineTool({
   permission: 'read',
   readOnly: true,
   async execute(args, context) {
-    const resolved = context.sandbox.resolve(args.path);
+    const resolved = await context.sandbox.resolveReal(args.path);
     let stat: Awaited<ReturnType<typeof fs.stat>>;
     try {
       stat = await fs.stat(resolved.absolute);
@@ -127,7 +129,9 @@ export const readFileTool: Tool = defineTool({
     } catch {
       return null;
     }
-    if (!resolved.sensitive) return null;
+    // A harmless-looking name can be a symlink to .env; judge by the target.
+    const real = await fs.realpath(resolved.absolute).catch(() => resolved.absolute);
+    if (!resolved.sensitive && !isSensitivePath(real)) return null;
     return {
       category: 'read',
       tool: 'read_file',
@@ -160,6 +164,12 @@ export const readFileTool: Tool = defineTool({
       return toolError(`${resolved.relative} is an image. Use the read_image tool.`);
     }
 
+    if (stat.size > MAX_READ_BYTES) {
+      return toolError(
+        `${resolved.relative} is ${formatBytes(stat.size)}, too large to read whole. Use search_files to find the relevant part, or execute_command with head/tail.`,
+      );
+    }
+
     const buffer = await fs.readFile(resolved.absolute);
     if (looksBinary(buffer)) {
       return toolError(
@@ -169,6 +179,8 @@ export const readFileTool: Tool = defineTool({
 
     const text = normalizeEol(buffer.toString('utf8'));
     const allLines = text.split('\n');
+    // A trailing newline ends the last line; it does not start another one.
+    if (allLines.length > 1 && text.endsWith('\n')) allLines.pop();
     const start = (args.offset ?? 1) - 1;
     const limit = args.limit ?? 2000;
     const slice = allLines.slice(start, start + limit);
@@ -273,8 +285,7 @@ export const writeFileTool: Tool = defineTool({
 
     const existing = await readIfExists(resolved.absolute);
     const isNew = existing === null;
-    const eol = existing ? detectEol(existing) : '\n';
-    const next = applyEol(args.content, eol);
+    const next = restoreEol(existing ?? '', args.content);
 
     await context.checkpoints?.capture(resolved.absolute, isNew ? 'created' : 'modified');
 
@@ -324,7 +335,7 @@ export const editFileTool: Tool = defineTool({
   readOnly: false,
   async authorize(args, context) {
     const resolved = context.sandbox.resolve(args.path);
-    const existing = await readIfExists(resolved.absolute);
+    const existing = await readIfExists(resolved.absolute, { strictUtf8: true });
     if (existing === null) return null; // execute() reports the missing file.
     const applied = applyEdit(existing, args.old_string, args.new_string, args.replace_all);
     if (!applied.ok) return null; // execute() reports the match failure.
@@ -353,7 +364,7 @@ export const editFileTool: Tool = defineTool({
    */
   async narrow(args, selectedHunks, context) {
     const resolved = context.sandbox.resolve(args.path);
-    const existing = await readIfExists(resolved.absolute);
+    const existing = await readIfExists(resolved.absolute, { strictUtf8: true });
     if (existing === null) return null;
     const applied = applyEdit(existing, args.old_string, args.new_string, args.replace_all);
     if (!applied.ok) return null;
@@ -374,7 +385,7 @@ export const editFileTool: Tool = defineTool({
     const stale = await checkFreshness(resolved.absolute, resolved.relative, context);
     if (stale) return stale;
 
-    const existing = await readIfExists(resolved.absolute);
+    const existing = await readIfExists(resolved.absolute, { strictUtf8: true });
     if (existing === null) {
       return toolError(`File not found: ${resolved.relative}. Use write_file to create it.`);
     }
@@ -386,8 +397,7 @@ export const editFileTool: Tool = defineTool({
 
     await context.checkpoints?.capture(resolved.absolute, 'modified');
 
-    const eol = detectEol(existing);
-    await fs.writeFile(resolved.absolute, applyEol(applied.text, eol), 'utf8');
+    await fs.writeFile(resolved.absolute, restoreEol(existing, applied.text), 'utf8');
     await noteWritten(resolved.absolute, context);
 
     const diff = unifiedDiff(resolved.relative, existing, applied.text);
@@ -442,8 +452,15 @@ export function applyEdit(
     };
   }
 
-  const next = replaceAll ? text.split(needle).join(replacement) : text.replace(needle, replacement);
+  const next = replaceAll ? text.split(needle).join(replacement) : text.replace(needle, () => replacement);
   return { ok: true, text: next, count: occurrences, reason: '' };
+}
+
+/** Compared case-insensitively on Windows, where `E:\WS` and `e:\ws` are one directory. */
+function isAuthorizedRoot(absolute: string, context: ToolContext): boolean {
+  const fold = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const target = fold(absolute);
+  return context.sandbox.authorizedRoots.some((root) => fold(root) === target);
 }
 
 function countOccurrences(haystack: string, needle: string): number {
@@ -473,7 +490,7 @@ export const deleteFileTool: Tool = defineTool({
   readOnly: false,
   async authorize(args, context) {
     const resolved = context.sandbox.resolve(args.path);
-    if (resolved.absolute === context.sandbox.root) return null; // execute() refuses this.
+    if (isAuthorizedRoot(resolved.absolute, context)) return null; // execute() refuses this.
     const stat = await statOrNull(resolved.absolute);
     if (!stat) return null;
 
@@ -497,7 +514,7 @@ export const deleteFileTool: Tool = defineTool({
   },
   async execute(args, context) {
     const resolved = await context.sandbox.resolveReal(args.path);
-    if (resolved.absolute === context.sandbox.root) {
+    if (resolved.relative === '.' || isAuthorizedRoot(resolved.absolute, context)) {
       return toolError('Refusing to delete the workspace root.');
     }
     const stat = await statOrNull(resolved.absolute);
@@ -555,22 +572,38 @@ export const moveFileTool: Tool = defineTool({
     const from = await context.sandbox.resolveReal(args.source);
     const to = await context.sandbox.resolveReal(args.destination);
 
-    if (!(await statOrNull(from.absolute))) {
+    const fromStat = await statOrNull(from.absolute);
+    if (!fromStat) {
       return toolError(`Source not found: ${from.relative}`);
     }
-    if (!args.overwrite && (await statOrNull(to.absolute))) {
+    const toStat = await statOrNull(to.absolute);
+    // On a case-insensitive filesystem `Foo.ts -> foo.ts` finds the source
+    // itself at the destination. That is a rename, not a collision.
+    const sameFile =
+      toStat !== null && toStat.ino === fromStat.ino && toStat.dev === fromStat.dev && toStat.ino !== 0;
+    if (!args.overwrite && toStat && !sameFile) {
       return toolError(`Destination already exists: ${to.relative}. Set overwrite to replace it.`);
     }
 
     await context.checkpoints?.capture(from.absolute, 'moved', to.absolute);
-    if (await statOrNull(to.absolute)) {
+    if (toStat && !sameFile) {
       // The destination is about to be replaced, so its contents need saving too.
       await context.checkpoints?.capture(to.absolute, 'modified');
     }
 
+    const known = context.fileTracker?.take(from.absolute);
     await fs.mkdir(path.dirname(to.absolute), { recursive: true });
-    await fs.rename(from.absolute, to.absolute);
-    context.fileTracker?.forget(from.absolute);
+    try {
+      await fs.rename(from.absolute, to.absolute);
+    } catch (error) {
+      // rename cannot cross volumes (an extra root on another drive); copy
+      // then remove does the same thing the slow way.
+      if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+      if (toStat && args.overwrite) await fs.rm(to.absolute, { recursive: true, force: true });
+      await fs.cp(from.absolute, to.absolute, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true });
+      await fs.rm(from.absolute, { recursive: true, force: true });
+    }
+    context.fileTracker?.moved(known, to.absolute);
 
     const summary = `Moved ${from.relative} → ${to.relative}`;
     return toolOk(summary, { kind: 'status', summary });
@@ -601,11 +634,24 @@ async function noteWritten(absolute: string, context: ToolContext): Promise<void
   if (stat) context.fileTracker.noteWrite(absolute, stat.mtimeMs, stat.size);
 }
 
-export async function readIfExists(absolute: string): Promise<string | null> {
+export async function readIfExists(
+  absolute: string,
+  options: { strictUtf8?: boolean } = {},
+): Promise<string | null> {
   try {
     const buffer = await fs.readFile(absolute);
     if (looksBinary(buffer)) {
       throw new SandboxError(`${path.basename(absolute)} is a binary file; Orbit will not edit it.`);
+    }
+    if (options.strictUtf8) {
+      // A lossy decode would rewrite every non-UTF-8 byte in the file as U+FFFD.
+      try {
+        return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+      } catch {
+        throw new SandboxError(
+          `${path.basename(absolute)} is not valid UTF-8; Orbit will not edit it in place.`,
+        );
+      }
     }
     return buffer.toString('utf8');
   } catch (error) {

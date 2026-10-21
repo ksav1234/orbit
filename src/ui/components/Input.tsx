@@ -183,15 +183,15 @@ export function PromptInput({
       }
 
       // ── editing ──
-      if (key.backspace) {
-        if (at > 0) setBuffer(text.slice(0, at - 1) + text.slice(at), at - 1);
-        return;
-      }
-      if (key.delete) {
-        // Some terminals send DEL for backspace; treat it as a forward delete
-        // only when there is text ahead of the cursor.
-        if (at < text.length) setBuffer(text.slice(0, at) + text.slice(at + 1), at);
-        else if (at > 0) setBuffer(text.slice(0, at - 1) + text.slice(at), at - 1);
+      // Ink reports the Backspace key on macOS, Linux and Windows Terminal
+      // (DEL, 0x7f) as `delete`, and gives forward-Delete the same flag, so
+      // the two cannot be told apart: both erase backwards, as Backspace is
+      // by far the more common.
+      if (key.backspace || key.delete) {
+        if (at > 0) {
+          const start = previousIndex(text, at);
+          setBuffer(text.slice(0, start) + text.slice(at), start);
+        }
         return;
       }
 
@@ -221,11 +221,11 @@ export function PromptInput({
 
       // ── movement ──
       if (key.leftArrow) {
-        setBuffer(text, key.meta || key.ctrl ? wordStart(text, at) : Math.max(0, at - 1));
+        setBuffer(text, key.meta || key.ctrl ? wordStart(text, at) : previousIndex(text, at));
         return;
       }
       if (key.rightArrow) {
-        setBuffer(text, key.meta || key.ctrl ? wordEnd(text, at) : Math.min(text.length, at + 1));
+        setBuffer(text, key.meta || key.ctrl ? wordEnd(text, at) : nextIndex(text, at));
         return;
       }
 
@@ -343,8 +343,9 @@ function RenderedLine({
   }
 
   const before = line.slice(0, cursorIndex);
-  const at = line.slice(cursorIndex, cursorIndex + 1) || ' ';
-  const after = line.slice(cursorIndex + 1);
+  const end = nextIndex(line, cursorIndex);
+  const at = line.slice(cursorIndex, end) || ' ';
+  const after = line.slice(end);
 
   return (
     <Text color={theme.colors.text}>
@@ -370,8 +371,25 @@ function cursorForLine(value: string, cursor: number, lineIndex: number): number
   return null;
 }
 
+/** One code point back, so an emoji's surrogate pair is never split. */
+function previousIndex(value: string, cursor: number): number {
+  if (cursor <= 0) return 0;
+  const low = value.charCodeAt(cursor - 1);
+  const high = value.charCodeAt(cursor - 2);
+  const pair = low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
+  return cursor - (pair ? 2 : 1);
+}
+
+/** One code point forward. */
+function nextIndex(value: string, cursor: number): number {
+  if (cursor >= value.length) return value.length;
+  const code = value.codePointAt(cursor) ?? 0;
+  return cursor + (code > 0xffff ? 2 : 1);
+}
+
 function lineStart(value: string, cursor: number): number {
-  const index = value.lastIndexOf('\n', Math.max(0, cursor - 1));
+  if (cursor <= 0) return 0;
+  const index = value.lastIndexOf('\n', cursor - 1);
   return index === -1 ? 0 : index + 1;
 }
 

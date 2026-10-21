@@ -13,6 +13,9 @@ export interface GlobOptions {
 
 export function globToRegExp(pattern: string, options: GlobOptions = {}): RegExp {
   const caseInsensitive = options.caseInsensitive ?? process.platform === 'win32';
+  // Paths are matched in forward-slash form, so a Windows pattern written with
+  // backslashes has to be too, or it never matches anything.
+  if (process.platform === 'win32') pattern = toForwardSlashes(pattern);
   let out = '';
   let i = 0;
 
@@ -48,6 +51,8 @@ export function globToRegExp(pattern: string, options: GlobOptions = {}): RegExp
       }
       let body = pattern.slice(i + 1, close);
       if (body.startsWith('!')) body = '^' + body.slice(1);
+      // Like `*` and `?`, a negated class stays inside one path segment.
+      if (body.startsWith('^')) body += '/';
       out += `[${body}]`;
       i = close + 1;
       continue;
@@ -78,7 +83,8 @@ export function matchesGlob(filePath: string, pattern: string, options?: GlobOpt
   const regex = globToRegExp(pattern, options);
   if (regex.test(normalized)) return true;
   // A bare pattern with no separator also matches by basename, as users expect.
-  if (!pattern.includes('/')) {
+  const separated = process.platform === 'win32' ? toForwardSlashes(pattern) : pattern;
+  if (!separated.includes('/')) {
     const base = normalized.slice(normalized.lastIndexOf('/') + 1);
     return globToRegExp(pattern, options).test(base);
   }
@@ -117,6 +123,10 @@ function splitAlternatives(body: string): string[] {
   }
   out.push(current);
   return out;
+}
+
+function toForwardSlashes(pattern: string): string {
+  return pattern.split('\\').join('/');
 }
 
 export function escapeRegExp(text: string): string {

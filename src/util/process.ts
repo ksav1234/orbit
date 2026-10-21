@@ -43,12 +43,24 @@ function findOnPath(command: string): string | null {
   return null;
 }
 
-/** Quote a value so cmd.exe passes it through unchanged. */
+/** Characters cmd.exe acts on; escaped with `^`, quotes included. */
+const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
+
+/**
+ * Quote an argument for a program launched through `cmd.exe /d /s /c`.
+ *
+ * Two parsers see it: cmd.exe, then the program's own argv parser. The value
+ * is first quoted for the program (backslashes before a quote doubled, quote
+ * as `\"`), then every cmd metacharacter — the quotes too — is caret-escaped.
+ * cmd.exe does not honour `\"`, so without that a `"` in the value would end
+ * the quoted region and leave `&` or `%VAR%` live. Batch shims (npx, rg, …)
+ * forward their arguments through `%*`, which cmd parses a second time, so
+ * the caret escaping is applied twice.
+ */
 function quoteForCmd(value: string): string {
-  if (value === '') return '""';
-  if (!/[\s"&|<>^()%!]/.test(value)) return value;
-  // Double any backslashes that precede a quote, then escape the quote.
-  return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`;
+  const forProgram = value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1');
+  const quoted = `"${forProgram}"`.replace(CMD_META, '^$1');
+  return quoted.replace(CMD_META, '^$1');
 }
 
 export interface PreparedSpawn {
@@ -71,7 +83,10 @@ export function prepareSpawn(command: string, args: string[] = []): PreparedSpaw
   if (!resolved) return { command, args, verbatim: false };
 
   if (/\.(cmd|bat)$/i.test(resolved)) {
-    const line = [resolved, ...args].map(quoteForCmd).join(' ');
+    const line = [
+      resolved.replace(CMD_META, '^$1'),
+      ...args.map(quoteForCmd),
+    ].join(' ');
     return {
       command: process.env.ComSpec ?? 'cmd.exe',
       // The outer quotes are required: when the string after /c both starts and
@@ -119,6 +134,32 @@ export interface RunResult {
  * Spawn a child process with cancellation, a timeout, and bounded output.
  * Cancellation and timeouts terminate the whole process tree where possible.
  */
+/**
+ * POSIX process groups of commands still running.
+ *
+ * Each command runs in its own group so a cancel reaches its whole tree — but
+ * that also takes it out of the terminal's foreground group, so it no longer
+ * gets the Ctrl+C that ends Orbit. Without this, quitting Orbit mid-command
+ * would leave the command (and everything it started) running as an orphan.
+ */
+const liveGroups = new Set<number>();
+let exitHookInstalled = false;
+
+function trackGroup(pid: number): void {
+  liveGroups.add(pid);
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.once('exit', () => {
+    for (const group of liveGroups) {
+      try {
+        process.kill(-group, 'SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+}
+
 export function runCommand(options: RunOptions): Promise<RunResult> {
   const {
     command,
@@ -142,10 +183,14 @@ export function runCommand(options: RunOptions): Promise<RunResult> {
       ? { command, args, verbatim: false }
       : prepareSpawn(command, args);
 
+    const posix = process.platform !== 'win32';
     const spawnOptions: SpawnOptions = {
       cwd,
       env: childEnv(env),
       shell,
+      // Its own process group on POSIX, so a kill reaches everything the shell
+      // started (`npm test` under `sh -c`), not just the shell.
+      detached: posix,
       windowsHide: true,
       windowsVerbatimArguments: prepared.verbatim,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -158,6 +203,9 @@ export function runCommand(options: RunOptions): Promise<RunResult> {
       reject(error);
       return;
     }
+
+    const group = posix ? child.pid : undefined;
+    if (group !== undefined) trackGroup(group);
 
     let stdout = '';
     let stderr = '';
@@ -186,16 +234,26 @@ export function runCommand(options: RunOptions): Promise<RunResult> {
     child.stdout?.on('data', (chunk: string) => append(chunk, 'stdout'));
     child.stderr?.on('data', (chunk: string) => append(chunk, 'stderr'));
 
+    const signalGroup = (sig: NodeJS.Signals) => {
+      try {
+        process.kill(-child.pid!, sig);
+      } catch {
+        // The group is already gone, or was never created: signal the child.
+        child.kill(sig);
+      }
+    };
+
     const kill = () => {
       if (child.pid === undefined) return;
       try {
-        if (process.platform === 'win32') {
+        if (!posix) {
           // taskkill terminates the whole tree; npm/git spawn helper processes.
-          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+          const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+          killer.on('error', (error) => log.debug('taskkill failed', { error: String(error) }));
         } else {
-          child.kill('SIGTERM');
+          signalGroup('SIGTERM');
           setTimeout(() => {
-            if (!settled) child.kill('SIGKILL');
+            if (!settled) signalGroup('SIGKILL');
           }, 2000).unref();
         }
       } catch (error) {
@@ -215,9 +273,12 @@ export function runCommand(options: RunOptions): Promise<RunResult> {
     if (signal?.aborted) onAbort();
     else signal?.addEventListener('abort', onAbort, { once: true });
 
+    let drainTimer: NodeJS.Timeout | undefined;
     const cleanup = () => {
       settled = true;
+      if (group !== undefined) liveGroups.delete(group);
       clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
       signal?.removeEventListener('abort', onAbort);
     };
 
@@ -230,7 +291,8 @@ export function runCommand(options: RunOptions): Promise<RunResult> {
       reject(error);
     });
 
-    child.on('close', (code, sig) => {
+    const finish = (code: number | null, sig: NodeJS.Signals | null) => {
+      if (settled) return;
       cleanup();
       resolve({
         code,
@@ -243,7 +305,19 @@ export function runCommand(options: RunOptions): Promise<RunResult> {
         cancelled,
         truncated,
       });
+    };
+
+    child.on('close', finish);
+    // A process that left a background child holding stdout open never emits
+    // 'close'. Once it has exited, give the pipes a moment to drain, then
+    // report rather than hang.
+    child.on('exit', (code, sig) => {
+      drainTimer = setTimeout(() => finish(code, sig), 1000);
     });
+
+    // A child that exits without reading its input raises EPIPE here, which
+    // would otherwise crash Orbit as an unhandled 'error' event.
+    child.stdin?.on('error', (error) => log.debug('child stdin closed early', { error: String(error) }));
 
     if (input !== undefined) {
       child.stdin?.write(input);

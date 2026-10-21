@@ -9,12 +9,18 @@ export type DeepSeekProviderOptions = Omit<OpenAICompatibleOptions, 'id' | 'name
  */
 export class DeepSeekProvider extends OpenAICompatibleProvider {
   constructor(options: DeepSeekProviderOptions) {
+    // Options first, defaults after: an explicit `undefined` must not erase a default.
     super({
+      ...options,
       id: options.id ?? 'deepseek',
       name: options.name ?? 'DeepSeek',
       baseURL: options.baseURL ?? 'https://api.deepseek.com/v1',
       supportsVision: options.supportsVision ?? false,
-      ...options,
     });
+  }
+
+  /** DeepSeek's thinking models need their reasoning back within a tool turn. */
+  protected override replaysReasoning(): boolean {
+    return true;
   }
 }

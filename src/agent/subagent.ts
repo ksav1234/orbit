@@ -83,11 +83,19 @@ export const taskTool: Tool = defineTool({
         progress: (message) => context.progress(`${args.description}: ${message}`),
       });
 
-      const report = result.text.trim();
+      let report = result.text.trim();
+      if (result.error && !report) {
+        return toolError(`The sub-agent failed: ${result.error}`);
+      }
       if (!report) {
         return toolError(
           `The sub-agent finished without producing a report after ${pluralize(result.toolCalls, 'tool call')}. Try a more specific task, or do the work directly.`,
         );
+      }
+      if (result.reason && result.reason !== 'complete') {
+        // A sub-agent cut off at its step limit is not a finished report, and
+        // the parent must not act on it as one.
+        report = `[Incomplete: the sub-agent stopped (${result.reason}) before finishing. Treat this as partial.]\n\n${report}`;
       }
 
       const clamped = clampChars(report, context.config.maxFileReadChars);

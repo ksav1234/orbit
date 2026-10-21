@@ -8,6 +8,8 @@ import { clampChars, formatBytes, pluralize } from '../util/format.js';
 import { createLogger } from '../util/logger.js';
 
 const log = createLogger('tools:pdf');
+// Upper bound for a page spec parsed before the real page count is known.
+const MAX_PAGE_SPEC = 10_000;
 
 export interface PdfPage {
   number: number;
@@ -273,7 +275,11 @@ export const readPdfTool: Tool = defineTool({
 
     let document: PdfDocument;
     try {
+      // Only a query needs every page; otherwise extract just what is shown.
+      const wanted = args.pages ? parsePageRange(args.pages, MAX_PAGE_SPEC) : [];
       document = await extractPdf(resolved.absolute, {
+        ...(wanted.length > 0 ? { pageNumbers: wanted } : {}),
+        ...(!args.pages && !args.query ? { maxPages: args.max_pages } : {}),
         signal: context.signal,
         onProgress: (page, total) => context.progress(`Extracting page ${page}/${total}`),
       });

@@ -823,7 +823,79 @@ up, and the newest survive the 50-entry cap. They go into the system prompt as
 context you *can* override — the live conversation always wins, and Orbit is
 told to say so if one conflicts with what you are asking now.
 
+When there are more lessons than fit the prompt budget (`agent.lessonTokens`),
+the ones that bear on what you are asking right now are chosen first and the
+rest of the room goes to the most recent. While they all fit, all of them are
+shown and the prompt stays identical turn to turn, so prompt caching keeps
+working. Changing your mind replaces the old rule rather than keeping both:
+"use npm" after "never use npm" leaves only "use npm".
+
 Turn it off with `agent.rememberLessons: false`.
+
+### Rules for this session: pinned instructions
+
+A lesson outlives the session; a pin is for the piece of work in front of you.
+Pinned instructions live in the system prompt, which compaction never touches,
+and are saved with the session — so a rule given on turn 3 still holds on turn
+300, and after `--resume`.
+
+```
+› /pin don't touch anything under migrations/
+› /pin                       # list them
+› /pin remove 2
+› /pin clear
+```
+
+Rules you state in passing ("from now on, always run the linter first") are
+pinned for you as well as remembered as lessons, and the model can pin a
+constraint you gave with the `pin_instruction` tool. It cannot crowd yours out:
+at the 30-pin limit it is refused, and your own pins win the prompt budget.
+
+### Nothing compacted is lost: recall
+
+Compaction has to forget to stay inside the window, but forgetting does not
+mean losing. Everything it summarises, shortens or trims is written word for
+word to an archive beside the session (`~/.orbit/sessions/<id>.archive.jsonl`),
+and the model can search it with the `recall` tool — the exact error from two
+hours ago, the decision about the cache key, the full output of a tool result
+that was cut to 600 characters. Shortened results and summaries say so, and
+give the id to read the original back.
+
+The archive is deleted with its session. With `sessions.persist: false` it is
+kept in memory only.
+
+### How this project is built: learned facts
+
+Every session used to start by rediscovering the same things: which command
+runs the tests, that `npm run lint` does not exist here, that the suite takes
+four minutes. Orbit now remembers them, per workspace, from commands it
+actually ran — its own test, type-check, lint, format and build commands, and
+the checks it runs when verifying its work.
+
+Only clean outcomes are kept. Exit 0 means "this works here"; "missing script"
+or "not installed" means "do not try this again". A failing test run is not a
+fact about the project — it is where the code is today — so it is not stored,
+and the prompt is only rebuilt when something actually changes.
+
+```
+› /facts
+
+  1. typecheck npm run typecheck  — works, seen 4×
+  2. test      npm test           — works, seen 3×
+  3. lint      npm run lint       — unavailable (no such script in package.json)
+```
+
+`/facts forget <n>` and `/facts clear` remove them; turn it off with
+`agent.rememberFacts: false`.
+
+### Going in circles
+
+When a tool call fails, Orbit keeps count for the turn. The second time the
+*identical* call fails with the same error, the result tells the model so,
+with the count, and that repeating it will fail again. The third time you get a
+notice too. Failing the same way with *different* arguments three times — edits
+that keep missing their target, reads of files that keep not existing — gets a
+note to step back and find out why (for edits: re-read the file first).
 
 ## When Orbit edits Orbit
 

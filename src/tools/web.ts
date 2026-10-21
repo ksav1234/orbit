@@ -229,7 +229,12 @@ export const webSearchTool: Tool = defineTool({
 
 const fetchSchema = z.object({
   urls: z
-    .array(z.string().url())
+    .array(
+      z
+        .string()
+        .url()
+        .refine((url) => /^https?:\/\//i.test(url), 'Only http and https URLs can be fetched.'),
+    )
     .min(1)
     .max(5)
     .describe('Page URLs to read. Prefer one or two at a time.'),

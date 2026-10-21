@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { McpClient, renderMcpContent, type McpToolDescriptor } from './client.js';
 import { toolError, toolOk, type Tool, type ToolContext, type ToolResult } from '../tools/registry.js';
@@ -9,9 +10,28 @@ import type { McpConfig } from '../config/schema.js';
 
 const log = createLogger('mcp:tools');
 
+/** Providers reject tool names longer than this. */
+const MAX_TOOL_NAME = 64;
+
 /** MCP tool names are namespaced so two servers cannot collide. */
 export function mcpToolName(serverId: string, toolName: string): string {
-  return `mcp__${serverId}__${toolName}`.replace(/[^A-Za-z0-9_]/g, '_');
+  const name = `mcp__${serverId}__${toolName}`.replace(/[^A-Za-z0-9_]/g, '_');
+  if (name.length <= MAX_TOOL_NAME) return name;
+  // Keep a readable prefix and a hash of the whole, so two long names that
+  // share a prefix still differ.
+  const hash = createHash('sha256').update(name).digest('hex').slice(0, 8);
+  return `${name.slice(0, MAX_TOOL_NAME - 9)}_${hash}`;
+}
+
+/** A name not yet in `taken`: sanitising can map distinct names onto one. */
+function uniqueToolName(base: string, taken: Set<string>): string {
+  let name = base;
+  for (let n = 2; taken.has(name); n++) {
+    const suffix = `_${n}`;
+    name = base.slice(0, MAX_TOOL_NAME - suffix.length) + suffix;
+  }
+  taken.add(name);
+  return name;
 }
 
 /**
@@ -21,8 +41,11 @@ export function mcpToolName(serverId: string, toolName: string): string {
  * issue trackers), so every one of them is treated as a network operation and
  * goes through the same approval path as anything else.
  */
-export function createMcpTool(client: McpClient, descriptor: McpToolDescriptor): Tool {
-  const name = mcpToolName(client.id, descriptor.name);
+export function createMcpTool(
+  client: McpClient,
+  descriptor: McpToolDescriptor,
+  name = mcpToolName(client.id, descriptor.name),
+): Tool {
   const schema = normalizeSchema(descriptor.inputSchema);
 
   return {
@@ -70,7 +93,11 @@ export function createMcpTool(client: McpClient, descriptor: McpToolDescriptor):
       context.progress(`${client.name}: ${descriptor.name}`);
 
       try {
-        const result = await client.callTool(descriptor.name, (args ?? {}) as Record<string, unknown>);
+        const result = await client.callTool(
+          descriptor.name,
+          (args ?? {}) as Record<string, unknown>,
+          context.signal,
+        );
         const text = renderMcpContent(result.content).trim();
         const clamped = clampChars(text || '(the server returned no content)', context.config.maxOutputChars);
 
@@ -126,6 +153,7 @@ export async function startMcpServers(config: McpConfig): Promise<McpStartupResu
   const clients: McpClient[] = [];
   const tools: Tool[] = [];
   const failures: Array<{ id: string; error: string }> = [];
+  const started: Array<{ client: McpClient; descriptors: McpToolDescriptor[] }> = [];
 
   await Promise.all(
     entries.map(async ([id, server]) => {
@@ -133,13 +161,29 @@ export async function startMcpServers(config: McpConfig): Promise<McpStartupResu
       try {
         const descriptors = await client.start();
         clients.push(client);
-        for (const descriptor of descriptors) tools.push(createMcpTool(client, descriptor));
+        started.push({ client, descriptors });
       } catch (error) {
         failures.push({ id, error: errorMessage(error) });
         await client.stop();
       }
     }),
   );
+
+  // Named in config order, not start-up order, so a collision suffix lands on
+  // the same tool every session. A duplicate would otherwise make the tool
+  // registry throw and take the whole session down.
+  const order = new Map(entries.map(([id], index) => [id, index]));
+  started.sort((a, b) => (order.get(a.client.id) ?? 0) - (order.get(b.client.id) ?? 0));
+  const taken = new Set<string>();
+  for (const { client, descriptors } of started) {
+    const seen = new Set<string>();
+    for (const descriptor of descriptors) {
+      if (seen.has(descriptor.name)) continue; // A server listing a tool twice.
+      seen.add(descriptor.name);
+      const name = uniqueToolName(mcpToolName(client.id, descriptor.name), taken);
+      tools.push(createMcpTool(client, descriptor, name));
+    }
+  }
 
   return { clients, tools, failures };
 }

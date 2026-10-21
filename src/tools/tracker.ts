@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
 
 export type FreshnessVerdict = 'ok' | 'never-read' | 'stale';
 
@@ -18,8 +20,14 @@ export interface FreshnessCheck {
  * overwrite edits the user made in their editor in the meantime — silently,
  * because `edit_file` only checks that its `old_string` still matches.
  */
+interface ReadRecord {
+  mtimeMs: number;
+  at: number;
+  size: number;
+}
+
 export class FileReadTracker {
-  private readonly reads = new Map<string, { mtimeMs: number; at: number; size: number }>();
+  private readonly reads = new Map<string, ReadRecord>();
 
   noteRead(absolutePath: string, mtimeMs: number, size = 0): void {
     this.reads.set(key(absolutePath), { mtimeMs, at: Date.now(), size });
@@ -32,6 +40,24 @@ export class FileReadTracker {
 
   forget(absolutePath: string): void {
     this.reads.delete(key(absolutePath));
+  }
+
+  /** Remove and return what is known about a path, to re-file it elsewhere. */
+  take(absolutePath: string): ReadRecord | undefined {
+    const k = key(absolutePath);
+    const record = this.reads.get(k);
+    this.reads.delete(k);
+    return record;
+  }
+
+  /**
+   * A file moved: what was known about the source now describes the
+   * destination (a rename keeps the mtime), and whatever was known about a
+   * file it replaced no longer applies.
+   */
+  moved(record: ReadRecord | undefined, destination: string): void {
+    if (record) this.reads.set(key(destination), record);
+    else this.reads.delete(key(destination));
   }
 
   hasRead(absolutePath: string): boolean {
@@ -83,9 +109,30 @@ export class FileReadTracker {
   }
 }
 
-/** Windows paths are case-insensitive; normalise so the map agrees. */
+/**
+ * One key per file, however it was named.
+ *
+ * The native realpath resolves symlinks and, on case-insensitive filesystems
+ * (Windows, default macOS), returns the name's real casing — so `Foo.ts` and
+ * `foo.ts`, or a link and its target, cannot dodge the stale-write check by
+ * being spelled differently. A path that does not exist yet is keyed on its
+ * resolved parent.
+ */
 function key(absolutePath: string): string {
-  return process.platform === 'win32' ? absolutePath.toLowerCase() : absolutePath;
+  const resolved = realOrParent(path.resolve(absolutePath));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function realOrParent(absolutePath: string): string {
+  try {
+    return realpathSync.native(absolutePath);
+  } catch {
+    try {
+      return path.join(realpathSync.native(path.dirname(absolutePath)), path.basename(absolutePath));
+    } catch {
+      return absolutePath;
+    }
+  }
 }
 
 export function staleWriteMessage(relativePath: string): string {

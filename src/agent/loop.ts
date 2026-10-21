@@ -17,7 +17,7 @@ import { OrbitError, errorMessage, isCancellation, toFriendlyError } from '../ut
 import { formatCount } from '../util/format.js';
 import { mapConcurrent, retry, withTimeout } from '../util/async.js';
 import { createLogger } from '../util/logger.js';
-import { parseToolProtocol } from './protocol.js';
+import { parseToolProtocol, toProtocolHistory } from './protocol.js';
 import type { PlanStep } from './planner.js';
 
 const log = createLogger('agent:loop');
@@ -103,7 +103,7 @@ export interface AgentLoopDeps {
   emit(event: AgentEvent): void;
   /** Used by context compaction to fold old turns into a written summary. */
   summarize?: (transcript: string, signal?: AbortSignal) => Promise<string>;
-  onToolExecuted?(name: string, result: ToolResult): void;
+  onToolExecuted?(name: string, result: ToolResult, args?: unknown): void;
   /**
    * Lifecycle hooks around tool execution. `beforeTool` may veto the call by
    * returning a reason, which is reported to the model as a denial.
@@ -139,6 +139,14 @@ export class AgentLoop {
   private forcedBudget: number | undefined;
   /** Response budget granted for the request currently in flight. */
   private responseBudget: number;
+  /** Whether this run emits its own turn-end. */
+  private announceEnd = true;
+  /**
+   * Failed calls seen in this turn (including its repair rounds), by exact
+   * call and by tool + error, to notice the agent going in circles.
+   */
+  private readonly failures = new Map<string, number>();
+  private readonly failuresByTool = new Map<string, number>();
 
   constructor(deps: AgentLoopDeps) {
     this.deps = deps;
@@ -155,9 +163,21 @@ export class AgentLoop {
     return this.active;
   }
 
-  async run(signal: AbortSignal): Promise<TurnResult> {
+  /**
+   * Run until the model stops calling tools.
+   *
+   * `announceEnd: false` lets a caller that does more work after the loop
+   * (verify-and-repair) emit the one turn-end itself; otherwise the UI would
+   * go idle while checks are still running. Repair rounds also pass
+   * `announceStart: false`, so one user turn is one turn-start.
+   */
+  async run(
+    signal: AbortSignal,
+    options: { announceStart?: boolean; announceEnd?: boolean } = {},
+  ): Promise<TurnResult> {
     const { emit, config } = this.deps;
-    emit({ type: 'turn-start' });
+    this.announceEnd = options.announceEnd ?? true;
+    if (options.announceStart ?? true) emit({ type: 'turn-start' });
 
     let iterations = 0;
 
@@ -167,8 +187,12 @@ export class AgentLoop {
         iterations++;
 
         const decision = this.optimize();
+        const beforeCompaction = this.deps.context.length;
         await this.maybeCompact(signal, decision?.compactFirst ?? false);
         if (signal.aborted) return this.finish('cancelled', iterations);
+        // The grant was sized against the window before compaction freed room;
+        // sizing it again avoids a near-zero max_tokens after a squeeze.
+        if (decision?.compactFirst || this.deps.context.length !== beforeCompaction) this.optimize();
 
         emit({ type: 'request-start', iteration: iterations });
 
@@ -240,11 +264,19 @@ export class AgentLoop {
           return this.finish('complete', iterations);
         }
 
-        this.deps.context.addAssistantMessage(text, calls);
+        // Reasoning is kept only on tool-call turns, where some providers
+        // (DeepSeek) require it replayed for the rest of the turn.
+        this.deps.context.addAssistantMessage(text, calls, response.reasoning);
         if (text.trim()) emit({ type: 'assistant-message', text, reasoning: response.reasoning });
 
         const outcome = await this.executeCalls(calls, signal);
         if (outcome === 'cancelled') return this.finish('cancelled', iterations);
+        if (protocolErrors.length > 0) {
+          // Added after the results, so it cannot split them from their calls.
+          this.deps.context.addSystemNote(
+            `Some of your tool blocks could not be parsed and did not run: ${protocolErrors.join('; ')}. Re-send them using the exact protocol format.`,
+          );
+        }
       }
 
       this.deps.context.addSystemNote(
@@ -260,12 +292,14 @@ export class AgentLoop {
       const friendly = toFriendlyError(error, { provider: this.active.label });
       log.error('agent loop failed', { message: friendly.message, detail: friendly.detail });
       emit({ type: 'error', error: friendly });
+      // The UI leaves its busy state on turn-end, error or not.
+      if (this.announceEnd) emit({ type: 'turn-end', reason: 'error', iterations });
       return { reason: 'error', iterations, usage: { ...this.usage }, error: friendly };
     }
   }
 
   private finish(reason: TurnEndReason, iterations: number): TurnResult {
-    this.deps.emit({ type: 'turn-end', reason, iterations });
+    if (this.announceEnd) this.deps.emit({ type: 'turn-end', reason, iterations });
     return { reason, iterations, usage: { ...this.usage } };
   }
 
@@ -391,21 +425,65 @@ export class AgentLoop {
 
     return retry(
       async () => {
-        const events = provider.stream({
-          model,
-          messages: context.messages(),
-          tools: useNativeTools ? registry.definitions() : undefined,
-          temperature: config.temperature,
-          maxTokens: this.responseBudget,
-          cachePrefix: this.deps.optimizer?.getConfig().promptCaching ?? false,
-          signal,
-        });
+        // A server that accepts the request and then goes silent (half-open
+        // TCP, a hung gateway) would otherwise block the turn forever. The
+        // timer is an idle timer: a long answer that keeps streaming is fine.
+        const idleMs = config.requestTimeoutMs;
+        const attempt = new AbortController();
+        const onAbort = () => attempt.abort();
+        signal.addEventListener('abort', onAbort, { once: true });
+        let stalled = false;
+        let waitedMs = idleMs;
+        let timer: NodeJS.Timeout | undefined;
+        // Reasoning models can think for minutes before their first token,
+        // and keep-alive pings are not surfaced as events, so the wait for the
+        // first event is longer than the gap allowed between later ones.
+        const arm = (first = false) => {
+          if (!idleMs) return;
+          if (timer) clearTimeout(timer);
+          waitedMs = first ? idleMs * 3 : idleMs;
+          timer = setTimeout(() => {
+            stalled = true;
+            attempt.abort();
+          }, waitedMs);
+        };
 
         let final: ChatResponse | null = null;
-        for await (const event of events) {
-          if (event.type === 'text') emit({ type: 'text-delta', delta: event.delta });
-          else if (event.type === 'reasoning') emit({ type: 'reasoning-delta', delta: event.delta });
-          else if (event.type === 'done') final = event.response;
+        try {
+          arm(true);
+          const events = provider.stream({
+            model,
+            messages: useNativeTools ? context.messages() : toProtocolHistory(context.messages()),
+            tools: useNativeTools ? registry.definitions() : undefined,
+            temperature: config.temperature,
+            maxTokens: this.responseBudget,
+            cachePrefix: this.deps.optimizer?.getConfig().promptCaching ?? false,
+            signal: attempt.signal,
+          });
+
+          for await (const event of events) {
+            arm();
+            if (event.type === 'text') emit({ type: 'text-delta', delta: event.delta });
+            else if (event.type === 'reasoning') emit({ type: 'reasoning-delta', delta: event.delta });
+            else if (event.type === 'done') final = event.response;
+          }
+        } catch (error) {
+          if (!stalled) {
+            if (isCancellation(error) || signal.aborted) throw error;
+            // Transport failures surface as raw TypeErrors; classify them so
+            // they are retried and can trigger failover.
+            throw toFriendlyError(error, { provider: this.active.label });
+          }
+        } finally {
+          if (timer) clearTimeout(timer);
+          signal.removeEventListener('abort', onAbort);
+        }
+
+        if (stalled && !signal.aborted) {
+          throw new OrbitError(
+            `${this.active.label} sent nothing for ${Math.round(waitedMs / 1000)}s.`,
+            { kind: 'network', retryable: true },
+          );
         }
 
         if (!final) {
@@ -428,6 +506,48 @@ export class AgentLoop {
         },
       },
     );
+  }
+
+  /**
+   * Add a note to a failed result when the agent is repeating itself.
+   *
+   * A model that gets the same error back for the same call tends to try it
+   * once more, and again, each time spending a request. Saying so plainly —
+   * with the count — is usually enough to make it change approach. Two
+   * levels: the identical call failing again, and the same tool failing the
+   * same way with different arguments (e.g. edits that keep missing).
+   */
+  private withRepeatNote(call: ToolCall, args: unknown, result: ToolResult): string {
+    if (result.ok) return result.content;
+    const error = errorKey(result);
+    const exact = `${call.name}\u0000${stableStringify(args ?? {})}\u0000${error}`;
+    const byTool = `${call.name}\u0000${error}`;
+    const exactCount = (this.failures.get(exact) ?? 0) + 1;
+    const toolCount = (this.failuresByTool.get(byTool) ?? 0) + 1;
+    this.failures.set(exact, exactCount);
+    this.failuresByTool.set(byTool, toolCount);
+
+    if (exactCount >= 2) {
+      if (exactCount === 3) {
+        this.deps.emit({
+          type: 'notice',
+          message: `${call.name} has failed the same way ${exactCount} times this turn; Orbit told the model to change approach.`,
+        });
+      }
+      return [
+        result.content,
+        '',
+        `[Orbit] This exact ${call.name} call has now failed ${exactCount} times this turn with the same error. Running it again will fail again. Change something first: check your assumptions (re-read the file, list the directory, look at the actual error), use different arguments or a different tool, or ask the user if you are blocked.`,
+      ].join('\n');
+    }
+    if (toolCount >= 3) {
+      return [
+        result.content,
+        '',
+        `[Orbit] ${call.name} has failed ${toolCount} times this turn with the same error, even with different arguments. Step back and find out why before trying again${call.name === 'edit_file' ? ' — re-read the file: its contents are probably not what you think' : ''}.`,
+      ].join('\n');
+    }
+    return result.content;
   }
 
   /** Native tool calls when supported, parsed protocol blocks otherwise. */
@@ -453,6 +573,31 @@ export class AgentLoop {
    * consecutive read-only calls is parallelised.
    */
   private async executeCalls(calls: ToolCall[], signal: AbortSignal): Promise<'ok' | 'cancelled'> {
+    try {
+      return await this.executeCallsInner(calls, signal);
+    } finally {
+      // Every call needs a result, or the provider rejects the next request.
+      // A cancel or a throw part-way through the batch must not leave gaps.
+      // Only results after this batch's assistant message count; scanning the
+      // whole history would be slow and could match an older call's id.
+      const entries = this.deps.context.entries();
+      let start = entries.length;
+      while (start > 0 && entries[start - 1]!.message.role !== 'assistant') start--;
+      const answered = new Set(
+        entries
+          .slice(start)
+          .filter((entry) => entry.message.role === 'tool')
+          .map((entry) => entry.message.toolCallId),
+      );
+      for (const call of calls) {
+        if (!answered.has(call.id)) {
+          this.deps.context.addToolResult(call, 'Not run: the turn was cancelled before this call executed.');
+        }
+      }
+    }
+  }
+
+  private async executeCallsInner(calls: ToolCall[], signal: AbortSignal): Promise<'ok' | 'cancelled'> {
     const { registry, permissions, context, emit } = this.deps;
 
     interface Prepared {
@@ -541,7 +686,7 @@ export class AgentLoop {
       let partialNote: string | undefined;
 
       if (request) {
-        const decision = await permissions.check(request);
+        const decision = await permissions.check(request, signal);
         if (!decision.granted) {
           const reason = decision.reason ?? 'The user denied this operation.';
           prepared.push({
@@ -558,7 +703,13 @@ export class AgentLoop {
         // The user accepted some of the change. The tool rewrites its own
         // arguments to match, because only it knows how they map onto the file.
         if (decision.choice === 'partial' && decision.selectedHunks && tool.narrow) {
-          const narrowed = await tool.narrow(args, decision.selectedHunks, toolContext);
+          let narrowed: unknown;
+          try {
+            narrowed = await tool.narrow(args, decision.selectedHunks, toolContext);
+          } catch (error) {
+            prepared.push({ call, tool, args, readOnly: tool.readOnly, failure: toolError(errorMessage(error)) });
+            continue;
+          }
           if (narrowed === null) {
             // Refuse rather than write something that is neither what the model
             // proposed nor what the user picked.
@@ -592,7 +743,12 @@ export class AgentLoop {
 
     // Execute in the order the model requested, so tool results line up with
     // the calls. Only consecutive read-only calls are parallelised.
-    const batches = groupConsecutive(prepared, (item) => item.readOnly && !item.failure);
+    // `task` is read-only from the parent's view, but a sub-agent can raise
+    // permission prompts of its own, and the UI shows only one at a time.
+    const batches = groupConsecutive(
+      prepared,
+      (item) => item.readOnly && !item.failure && item.call.name !== 'task',
+    );
 
     // Images produced by tools are collected and attached *after* every tool
     // result: a user message in the middle would orphan the remaining results
@@ -603,7 +759,11 @@ export class AgentLoop {
     for (const batch of batches) {
       if (signal.aborted) return 'cancelled';
       const parallel =
-        this.deps.config.parallelReadTools && batch.length > 1 && batch[0]!.readOnly && !batch[0]!.failure;
+        this.deps.config.parallelReadTools &&
+        batch.length > 1 &&
+        batch[0]!.readOnly &&
+        !batch[0]!.failure &&
+        batch[0]!.call.name !== 'task';
 
       const collect = (parts: ContentPart[] | undefined, names: string[]): void => {
         if (!parts?.length) return;
@@ -612,10 +772,20 @@ export class AgentLoop {
       };
 
       if (parallel) {
-        await mapConcurrent(batch, PARALLEL_READ_LIMIT, async (item) => {
-          const produced = await this.dispatch(item, signal);
-          collect(produced.images, produced.names);
-        });
+        // Results finish in any order but are recorded in request order.
+        const results = new Map<string, string>();
+        const record = (call: ToolCall, content: string) => results.set(call.id, content);
+        try {
+          await mapConcurrent(batch, PARALLEL_READ_LIMIT, async (item) => {
+            const produced = await this.dispatch(item, signal, record);
+            collect(produced.images, produced.names);
+          });
+        } finally {
+          for (const item of batch) {
+            const content = results.get(item.call.id);
+            if (content !== undefined) context.addToolResult(item.call, content);
+          }
+        }
       } else {
         for (const item of batch) {
           if (signal.aborted) return 'cancelled';
@@ -648,8 +818,10 @@ export class AgentLoop {
       partialNote?: string;
     },
     signal: AbortSignal,
+    record: (call: ToolCall, content: string) => void = (call, content) =>
+      this.deps.context.addToolResult(call, content),
   ): Promise<{ images?: ContentPart[]; names: string[] }> {
-    const { emit, context } = this.deps;
+    const { emit } = this.deps;
 
     if (item.failure) {
       emit({ type: 'tool-start', call: item.call, readOnly: item.readOnly });
@@ -669,11 +841,16 @@ export class AgentLoop {
           durationMs: 0,
         });
       }
-      context.addToolResult(item.call, item.failure.content);
+      record(
+        item.call,
+        item.denialReason
+          ? item.failure.content
+          : this.withRepeatNote(item.call, item.args ?? item.call.arguments, item.failure),
+      );
       return { names: [] };
     }
 
-    return this.runOne(item.tool!, item.call, item.args, signal, item.partialNote);
+    return this.runOne(item.tool!, item.call, item.args, signal, item.partialNote, record);
   }
 
   private async runOne(
@@ -681,14 +858,21 @@ export class AgentLoop {
     call: ToolCall,
     args: unknown,
     signal: AbortSignal,
-    partialNote?: string,
+    partialNote: string | undefined,
+    record: (call: ToolCall, content: string) => void,
   ): Promise<{ images?: ContentPart[]; names: string[] }> {
-    const { emit, context } = this.deps;
+    const { emit } = this.deps;
     emit({ type: 'tool-start', call, readOnly: tool.readOnly });
 
     const started = Date.now();
+    // Per-call signal, so a hard timeout actually stops the tool rather than
+    // leaving it (or a sub-agent) running in the background.
+    const callController = new AbortController();
+    const onAbort = () => callController.abort();
+    if (signal.aborted) callController.abort();
+    else signal.addEventListener('abort', onAbort, { once: true });
     const toolContext = this.deps.createToolContext(
-      signal,
+      callController.signal,
       (message) => emit({ type: 'tool-progress', callId: call.id, message }),
       this.deps.optimizer?.toolLimits(),
     );
@@ -699,7 +883,8 @@ export class AgentLoop {
       const veto = await this.deps.hooks.beforeTool(call, args, signal);
       if (veto) {
         emit({ type: 'tool-denied', callId: call.id, name: tool.name, reason: veto });
-        context.addToolResult(call, `Refused by a hook: ${veto}`);
+        signal.removeEventListener('abort', onAbort);
+        record(call, `Refused by a hook: ${veto}`);
         return { names: [] };
       }
     }
@@ -715,25 +900,25 @@ export class AgentLoop {
       if (isCancellation(error) || signal.aborted) {
         result = toolError(`${tool.name} was cancelled before it finished.`);
       } else {
+        callController.abort();
         const friendly = toFriendlyError(error);
         log.warn('tool threw', { tool: tool.name, message: friendly.message });
         result = toolError(friendly.detail ? `${friendly.message} ${friendly.detail}` : friendly.message);
       }
     }
 
+    signal.removeEventListener('abort', onAbort);
     const durationMs = Date.now() - started;
     emit({ type: 'tool-end', callId: call.id, name: tool.name, result, durationMs });
-    this.deps.onToolExecuted?.(tool.name, result);
+    this.deps.onToolExecuted?.(tool.name, result, args);
     // Runs before the result is handed back, so a formatter has finished with
     // the file by the time the model reads about it.
     if (this.deps.hooks) await this.deps.hooks.afterTool(call, args, result, signal);
 
     // The model has to know it got less than it asked for, or it will assume the
     // rest landed and build on it.
-    context.addToolResult(
-      call,
-      partialNote ? `${result.content}\n\n${partialNote}` : result.content,
-    );
+    const content = this.withRepeatNote(call, args, result);
+    record(call, partialNote ? `${content}\n\n${partialNote}` : content);
 
     const images = result.images?.length ? result.images : undefined;
     return {
@@ -741,6 +926,32 @@ export class AgentLoop {
       names: images?.map((image) => image.name ?? image.mediaType) ?? [],
     };
   }
+}
+
+/** JSON with sorted keys, so the same arguments always give the same text. */
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([key, inner]) => `${JSON.stringify(key)}:${stableStringify(inner)}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/**
+ * An error reduced to what stays the same between attempts: no quoted text,
+ * paths, numbers or spacing — so "not found: a.ts" and "not found: b.ts" are
+ * the same failure for the per-tool count.
+ */
+function errorKey(result: ToolResult): string {
+  return (result.error ?? result.content)
+    .slice(0, 300)
+    .toLowerCase()
+    .replace(/(["'`]).*?\1/g, '<s>')
+    .replace(/[\w.~-]*[/\\][\w./\\~-]*|\b[\w-]+\.[a-z0-9]{1,5}\b/g, '<path>')
+    .replace(/\d+/g, '#')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /** Split a list into runs of consecutive items sharing a predicate value. */

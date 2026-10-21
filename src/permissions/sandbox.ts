@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { SandboxError } from '../util/errors.js';
@@ -85,11 +86,18 @@ export interface ResolvedPath {
 export class Sandbox {
   readonly root: string;
   private readonly roots: string[];
+  /**
+   * The roots with symlinks resolved. A realpath'd target has to be compared
+   * against these: under a symlinked workspace (macOS /tmp -> /private/tmp, a
+   * junction, a subst drive) it never matches the lexical root.
+   */
+  private readonly realRoots: string[];
   private readonly ignoreDirs: Set<string>;
 
   constructor(options: SandboxOptions) {
     this.root = path.resolve(options.root);
     this.roots = [this.root, ...(options.extraRoots ?? []).map((r) => path.resolve(r))];
+    this.realRoots = this.roots.map(realRoot);
     this.ignoreDirs = new Set([...DEFAULT_IGNORE_DIRS, ...(options.extraIgnore ?? [])]);
   }
 
@@ -100,15 +108,15 @@ export class Sandbox {
   /** Authorize an additional directory for this session. */
   addRoot(dir: string): void {
     const resolved = path.resolve(dir);
-    if (!this.roots.includes(resolved)) this.roots.push(resolved);
+    if (!this.roots.includes(resolved)) {
+      this.roots.push(resolved);
+      this.realRoots.push(realRoot(resolved));
+    }
   }
 
-  private containedBy(absolute: string): string | null {
-    for (const root of this.roots) {
-      const relative = path.relative(root, absolute);
-      const inside =
-        relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
-      if (inside) return root;
+  private containedBy(absolute: string, roots: readonly string[] = this.roots): string | null {
+    for (const root of roots) {
+      if (isWithin(root, absolute)) return root;
     }
     return null;
   }
@@ -153,7 +161,12 @@ export class Sandbox {
   async resolveReal(input: string): Promise<ResolvedPath> {
     const resolved = this.resolve(input);
     const real = await realpathOfNearestExisting(resolved.absolute);
-    if (real && !this.containedBy(real)) {
+    if (!real) {
+      // Could not establish where the path really leads; refuse rather than
+      // let a write follow an unverified symlink.
+      throw new SandboxError(`Could not verify where this path leads: ${tildify(resolved.absolute)}`);
+    }
+    if (!this.containedBy(real, this.realRoots) && !this.containedBy(real)) {
       throw new SandboxError(
         `Path resolves outside the workspace through a symlink: ${tildify(resolved.absolute)}`,
         `It points to ${tildify(real)}.`,
@@ -173,10 +186,27 @@ export class Sandbox {
 
   displayPath(absolute: string): string {
     const relative = path.relative(this.root, absolute);
-    if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+    if (relative && isWithin(this.root, absolute)) {
       return relative.split(path.sep).join('/');
     }
     return tildify(absolute);
+  }
+}
+
+/** True when `target` is `root` or below it. A file named `..env` is inside. */
+function isWithin(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  if (relative === '') return true;
+  if (path.isAbsolute(relative)) return false;
+  return relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+
+function realRoot(root: string): string {
+  try {
+    // .native matches what fs.promises.realpath reports (subst drives, junctions).
+    return realpathSync.native(root);
+  } catch {
+    return root;
   }
 }
 
@@ -196,7 +226,9 @@ async function realpathOfNearestExisting(target: string): Promise<string | null>
   let current = target;
   const missing: string[] = [];
 
-  for (let depth = 0; depth < 64; depth++) {
+  // No depth cap: stopping early would leave a deep path under a symlink
+  // unchecked. The walk ends at the filesystem root.
+  for (;;) {
     try {
       const real = await fs.realpath(current);
       return missing.length > 0 ? path.join(real, ...missing.reverse()) : real;
@@ -208,5 +240,4 @@ async function realpathOfNearestExisting(target: string): Promise<string | null>
       current = parent;
     }
   }
-  return null;
 }

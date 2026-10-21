@@ -48,11 +48,12 @@ import { SessionManager, newSessionRecord } from './sessions/manager.js';
 import { CheckpointManager } from './checkpoints/manager.js';
 import { BackgroundRegistry } from './tools/background.js';
 import { taskTool } from './agent/subagent.js';
+import { SessionMemory, createMemoryTools } from './agent/memory.js';
 import { startMcpServers, stopMcpServers, describeMcpServers } from './mcp/tools.js';
 import { runHeadless, type HeadlessOutput } from './cli/headless.js';
 import { askSecret } from './cli/prompt.js';
 import { createTheme } from './ui/theme.js';
-import { OrbitError, errorMessage } from './util/errors.js';
+import { OrbitError, errorMessage, isCancellation } from './util/errors.js';
 import { closeLogger, createLogger, enableDebugLogging } from './util/logger.js';
 import { ensureOrbitHome, isMainModule, orbitPaths, tildify } from './util/paths.js';
 import { maskKey } from './util/redact.js';
@@ -770,6 +771,20 @@ async function settleWithin<T>(promise: Promise<T>, ms: number): Promise<T | und
 async function startInteractive(options: StartOptions): Promise<number> {
   const { config, sessions } = options;
 
+  // Ink drives the interactive UI from raw-mode stdin. Without a TTY it throws
+  // a React reconciler stack trace in the user's face, so stop here instead and
+  // point at the mode that does work without one. Checked before anything
+  // starts: MCP servers, session-start hooks and a saved session would all be
+  // wasted, and session-start would fire with no matching session-end.
+  if (!options.headless && (!process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function')) {
+    printError(ui.error('Orbit needs an interactive terminal.'));
+    printError(ui.dim('stdin is not a TTY, which happens when input is piped or redirected.'));
+    printError('');
+    printError(ui.dim('To run a single prompt without the UI:'));
+    printError(ui.dim('  orbit --print -p "your prompt here"'));
+    return 1;
+  }
+
   const providerId = options.providerOverride ?? config.get().activeProvider;
   const providerConfig = providerId ? config.getProvider(providerId) : config.activeProvider();
 
@@ -827,6 +842,7 @@ async function startInteractive(options: StartOptions): Promise<number> {
 
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 15_000);
+    timer.unref();
     try {
       const found = await detectWindow({
         provider: target,
@@ -885,7 +901,9 @@ async function startInteractive(options: StartOptions): Promise<number> {
   // so opening a cloned repository cannot run anything.
   const hooks = new HookRunner(config.get().hooks);
 
-  const runtimeConfig = config.get();
+  // A copy, so a one-run flag such as --no-optimize is never written to disk
+  // by a later config.update().
+  const runtimeConfig = structuredClone(config.get());
   if (options.optimize === false) runtimeConfig.optimizer.enabled = false;
 
   // Web tools are registered only when a key exists, so the model is never
@@ -896,6 +914,12 @@ async function startInteractive(options: StartOptions): Promise<number> {
   // MCP servers extend the tool set; a server that fails to start is reported
   // and skipped rather than taking the session down with it.
   const mcp = await startMcpServers(runtimeConfig.mcp);
+  // From here on, a startup error must not leave child processes behind: their
+  // pipes would keep the event loop, and so Orbit, alive after the error.
+  onFatal(async () => {
+    background.stopAll();
+    await stopMcpServers(mcp.clients);
+  });
   for (const failure of mcp.failures) {
     warnings.push(`MCP server "${failure.id}" did not start: ${failure.error}`);
   }
@@ -903,10 +927,15 @@ async function startInteractive(options: StartOptions): Promise<number> {
     warnings.push(`MCP: ${describeMcpServers(mcp.clients)}. These run outside the workspace sandbox.`);
   }
 
+  // Pinned instructions and the searchable archive of compacted history,
+  // shared by the agent and the recall / pin_instruction tools.
+  const memory = new SessionMemory();
+
   const registry = buildToolRegistry({
     includeWeb: webAvailable,
     extraTools: [
       createPlanTool(planner),
+      ...createMemoryTools(memory),
       ...(runtimeConfig.subagents.enabled ? [taskTool] : []),
       ...mcp.tools,
     ],
@@ -952,6 +981,7 @@ async function startInteractive(options: StartOptions): Promise<number> {
     permissions,
     registry,
     planner,
+    memory,
     workspace,
     git,
     sessions,
@@ -1004,22 +1034,26 @@ async function startInteractive(options: StartOptions): Promise<number> {
 
   // Hook output goes to stderr so it cannot be confused with Orbit's own
   // reporting, and so `--print` stdout stays machine-readable.
+  // While Ink owns the terminal, a raw stderr write lands under its live region
+  // and garbles the redraw; console.* is patched by Ink and prints cleanly.
+  let inkActive = false;
+  const hookLine = (line: string) => (inkActive ? console.error(line) : printError(line));
   hooks.onOutcome((outcome) => {
     const label = describeHook(outcome.hook);
     if (outcome.error) {
-      printError(ui.warn(`Hook "${label}" could not run: ${outcome.error}`));
+      hookLine(ui.warn(`Hook "${label}" could not run: ${outcome.error}`));
       return;
     }
     if (outcome.timedOut) {
-      printError(ui.warn(`Hook "${label}" timed out after ${outcome.hook.timeoutMs}ms.`));
+      hookLine(ui.warn(`Hook "${label}" timed out after ${outcome.hook.timeoutMs}ms.`));
       return;
     }
     if (outcome.code !== 0) {
-      printError(ui.warn(`Hook "${label}" exited ${String(outcome.code)}.`));
+      hookLine(ui.warn(`Hook "${label}" exited ${String(outcome.code)}.`));
     }
     if (outcome.output && (outcome.hook.showOutput || outcome.code !== 0)) {
       for (const line of outcome.output.split('\n').slice(0, 20)) {
-        printError(ui.dim(`  ${line}`));
+        hookLine(ui.dim(`  ${line}`));
       }
     }
   });
@@ -1113,22 +1147,7 @@ async function startInteractive(options: StartOptions): Promise<number> {
     return result.exitCode;
   }
 
-  // Ink drives the interactive UI from raw-mode stdin. Without a TTY it throws
-  // a React reconciler stack trace in the user's face, so stop here instead and
-  // point at the mode that does work without one.
-  if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function') {
-    printError(ui.error('Orbit needs an interactive terminal.'));
-    printError(ui.dim('stdin is not a TTY, which happens when input is piped or redirected.'));
-    printError('');
-    printError(ui.dim('To run a single prompt without the UI:'));
-    printError(ui.dim('  orbit --print -p "your prompt here"'));
-    await agent.persist();
-    await usageTracker.save();
-    background.stopAll();
-    await stopMcpServers(mcp.clients);
-    return 1;
-  }
-
+  inkActive = true;
   const instance = render(
     React.createElement(App, {
       agent,
@@ -1171,6 +1190,7 @@ async function startInteractive(options: StartOptions): Promise<number> {
   );
 
   await instance.waitUntilExit();
+  inkActive = false;
   await agent.runHooks('session-end');
   await agent.persist();
   await usageTracker.save();
@@ -1704,6 +1724,11 @@ function reportStartupError(error: unknown): void {
   printError(ui.error(errorMessage(error)));
 }
 
+async function isDirectory(input: string): Promise<boolean> {
+  const stat = await fs.stat(path.resolve(input)).catch(() => null);
+  return Boolean(stat?.isDirectory());
+}
+
 async function resolveWorkspace(input: string | undefined): Promise<string> {
   const target = path.resolve(input ?? process.cwd());
   const stat = await fs.stat(target).catch(() => null);
@@ -1741,7 +1766,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 
   if (flags.debug) {
     const file = enableDebugLogging();
-    print(ui.dim(`Debug log: ${tildify(file)}`));
+    // stderr: stdout may be headless JSON that a pipe is parsing.
+    printError(ui.dim(`Debug log: ${tildify(file)}`));
   }
 
   // Only matters when the user's own NODE_ENV forces React's development build,
@@ -1826,12 +1852,24 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     resumeTarget = flags.resume;
   } else if (flags.resume === true) {
     resumeTarget = true;
+    // `--resume <id>`: the next word is an id unless it names a directory,
+    // since `orbit --resume ./project` is just as natural.
+    const next = positional[0];
+    if (next && !(await isDirectory(next))) {
+      resumeTarget = next;
+      positional.shift();
+    }
   }
+
+  const headless = flags.print === true || flags.output !== undefined;
+  // Headless without -p takes its prompt from the positionals, so none of them
+  // is the workspace: `orbit --print "summarise the failures"` runs in cwd.
+  const positionalIsPrompt = headless && typeof flags.prompt !== 'string';
 
   // Validate the workspace before setup, so a mistyped path is reported as one.
   let workspaceRoot: string;
   try {
-    workspaceRoot = await resolveWorkspace(positional[0]);
+    workspaceRoot = await resolveWorkspace(positionalIsPrompt ? undefined : positional[0]);
   } catch (error) {
     reportStartupError(error);
     return 1;
@@ -1852,14 +1890,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   }
 
   // `--print` (or piped stdin with a prompt) means nobody is watching a TUI.
-  const headlessPrompt =
-    flags.print === true || flags.output !== undefined
-      ? typeof flags.prompt === 'string'
-        ? flags.prompt
-        : positional.join(' ').trim() || undefined
-      : undefined;
+  const headlessPrompt = headless
+    ? typeof flags.prompt === 'string'
+      ? flags.prompt
+      : positional.join(' ').trim() || undefined
+    : undefined;
 
-  if ((flags.print === true || flags.output !== undefined) && !headlessPrompt) {
+  if (headless && !headlessPrompt) {
     printError(ui.error('--print needs a prompt: orbit --print -p "your request"'));
     return 1;
   }
@@ -1891,12 +1928,25 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   });
 }
 
+/** Cleanup that only has to run when startup or a session ends in an error. */
+const fatalCleanup: Array<() => Promise<void>> = [];
+function onFatal(cleanup: () => Promise<void>): void {
+  fatalCleanup.push(cleanup);
+}
+
 if (isMainModule(import.meta.url)) {
   main()
     .then((code) => {
       process.exitCode = code;
     })
-    .catch((error: unknown) => {
+    .catch(async (error: unknown) => {
+      for (const cleanup of fatalCleanup) await cleanup().catch(() => undefined);
+      if (isCancellation(error)) {
+        // Ctrl+C at a setup prompt: a deliberate stop, not a crash.
+        printError(ui.warn('Cancelled.'));
+        process.exitCode = 130;
+        return;
+      }
       log.error('fatal', { message: errorMessage(error) });
       reportStartupError(error);
       process.exitCode = 1;

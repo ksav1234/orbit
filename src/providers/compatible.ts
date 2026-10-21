@@ -1,4 +1,5 @@
-import { OrbitError, isCancellation } from '../util/errors.js';
+import { OrbitError, isCancellation, toFriendlyError } from '../util/errors.js';
+import { redact } from '../util/redact.js';
 import { createLogger } from '../util/logger.js';
 import { parseWindowFromError } from '../context/window.js';
 import { httpErrorFor, parseSSE, rawRequest, requestJSON } from './http.js';
@@ -175,7 +176,12 @@ export class OpenAICompatibleProvider implements AIProvider {
 
     // A server that accepts this is not enforcing a limit it will tell us
     // about, so there is nothing to learn.
-    if (response.ok) return undefined;
+    if (response.ok) {
+      // A server that accepted the absurd max_tokens would keep generating
+      // into an open socket; stop it.
+      await response.body?.cancel().catch(() => {});
+      return undefined;
+    }
 
     let text = '';
     try {
@@ -214,10 +220,36 @@ export class OpenAICompatibleProvider implements AIProvider {
       .sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  /** Whether assistant reasoning must be sent back during a tool-calling turn. */
+  protected replaysReasoning(): boolean {
+    return false;
+  }
+
   protected buildBody(request: ChatRequest, stream: boolean): Record<string, unknown> {
+    const allowImages = this.supportsVision(request.model);
+    // Only the current tool turn (after the last user message) carries
+    // reasoning; replaying older thinking is rejected or wasted.
+    let lastUser = -1;
+    if (this.replaysReasoning()) {
+      request.messages.forEach((m, i) => {
+        if (m.role === 'user') lastUser = i;
+      });
+    }
     const body: Record<string, unknown> = {
       model: request.model,
-      messages: request.messages.map((m) => toOpenAIMessage(m, this.supportsVision(request.model))),
+      messages: request.messages.map((m, i) => {
+        const out = toOpenAIMessage(m, allowImages);
+        if (
+          this.replaysReasoning() &&
+          i > lastUser &&
+          m.role === 'assistant' &&
+          m.toolCalls?.length &&
+          m.reasoning
+        ) {
+          out.reasoning_content = m.reasoning;
+        }
+        return out;
+      }),
       stream,
     };
     if (request.temperature !== undefined) body.temperature = request.temperature;
@@ -280,11 +312,17 @@ export class OpenAICompatibleProvider implements AIProvider {
     let usage: Usage | undefined;
     let finishReason: FinishReason = 'stop';
     let model = request.model;
+    // Either [DONE] or a finish_reason marks a complete response; a stream
+    // that closes with neither was cut off.
+    let sawTerminal = false;
 
     try {
       for await (const message of parseSSE(response, request.signal)) {
         if (request.signal?.aborted) break;
-        if (message.data === '[DONE]') break;
+        if (message.data === '[DONE]') {
+          sawTerminal = true;
+          break;
+        }
 
         let chunk: OpenAIChunk;
         try {
@@ -299,7 +337,8 @@ export class OpenAICompatibleProvider implements AIProvider {
             typeof chunk.error === 'string' ? chunk.error : (chunk.error.message ?? 'unknown');
           throw new OrbitError(`${this.name} reported an error mid-stream.`, {
             kind: 'provider',
-            detail,
+            detail: redact(detail),
+            retryable: true,
           });
         }
 
@@ -331,6 +370,14 @@ export class OpenAICompatibleProvider implements AIProvider {
           }
         }
         if (choice.finish_reason) {
+          sawTerminal = true;
+          if (choice.finish_reason === 'error') {
+            // OpenRouter's signal that the upstream failed partway through.
+            throw new OrbitError(`${this.name} reported an upstream error mid-stream.`, {
+              kind: 'provider',
+              retryable: true,
+            });
+          }
           finishReason = mapFinishReason(choice.finish_reason, accumulator.size > 0);
         }
       }
@@ -338,8 +385,15 @@ export class OpenAICompatibleProvider implements AIProvider {
       if (isCancellation(error) || request.signal?.aborted) {
         finishReason = 'cancelled';
       } else {
-        throw error;
+        throw toFriendlyError(error, { provider: this.name });
       }
+    }
+
+    if (!sawTerminal && finishReason !== 'cancelled' && !request.signal?.aborted) {
+      throw new OrbitError(`${this.name} closed the stream before the response finished.`, {
+        kind: 'network',
+        retryable: true,
+      });
     }
 
     const toolCalls = accumulator.finish();
@@ -362,19 +416,35 @@ export class OpenAICompatibleProvider implements AIProvider {
 /** Streamed tool calls arrive as fragments keyed by index; reassemble them. */
 export class ToolCallAccumulator {
   private readonly byIndex = new Map<number, { id: string; name: string; args: string }>();
+  private lastIndex = 0;
 
   get size(): number {
     return this.byIndex.size;
   }
 
+  /**
+   * Some gateways stream whole calls without `index`. A fragment carrying a
+   * new id then starts a new call rather than merging into the previous one.
+   */
+  private indexFor(call: OpenAIToolCallDelta): number {
+    if (call.index !== undefined) return call.index;
+    if (call.id) {
+      for (const [index, entry] of this.byIndex) if (entry.id === call.id) return index;
+      const current = this.byIndex.get(this.lastIndex);
+      if (current && current.id !== call.id) return Math.max(...this.byIndex.keys()) + 1;
+    }
+    return this.lastIndex;
+  }
+
   idFor(call: OpenAIToolCallDelta): string {
-    const index = call.index ?? 0;
+    const index = call.index ?? this.lastIndex;
     return this.byIndex.get(index)?.id ?? call.id ?? `call_${index}`;
   }
 
   /** Returns the call header when this fragment starts a new call. */
   push(call: OpenAIToolCallDelta): { id: string; name: string } | null {
-    const index = call.index ?? 0;
+    const index = this.indexFor(call);
+    this.lastIndex = index;
     const existing = this.byIndex.get(index);
     if (!existing) {
       const entry = {
@@ -385,7 +455,8 @@ export class ToolCallAccumulator {
       this.byIndex.set(index, entry);
       return entry.name ? { id: entry.id, name: entry.name } : null;
     }
-    if (call.id) existing.id = call.id;
+    // Once tool-call-start has announced an id, it must not change.
+    if (call.id && !existing.name) existing.id = call.id;
     const hadName = Boolean(existing.name);
     if (call.function?.name) existing.name = call.function.name;
     if (call.function?.arguments) existing.args += call.function.arguments;
@@ -496,10 +567,9 @@ function toOpenAIMessage(message: Message, allowImages: boolean): Record<string,
     return {
       role: 'assistant',
       content: flattenForText(message.content) || null,
-      tool_calls: message.toolCalls.map((call, index) => ({
+      tool_calls: message.toolCalls.map((call) => ({
         id: call.id,
         type: 'function',
-        index,
         function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) },
       })),
     };

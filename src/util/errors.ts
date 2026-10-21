@@ -22,6 +22,8 @@ export interface OrbitErrorOptions {
   cause?: unknown;
   /** Whether an automatic retry could plausibly succeed. */
   retryable?: boolean;
+  /** How long the server asked us to wait before retrying (Retry-After). */
+  retryAfterMs?: number;
 }
 
 export class OrbitError extends Error {
@@ -29,6 +31,7 @@ export class OrbitError extends Error {
   readonly detail?: string;
   readonly hints: string[];
   readonly retryable: boolean;
+  readonly retryAfterMs?: number;
 
   constructor(message: string, options: OrbitErrorOptions = {}) {
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
@@ -37,6 +40,7 @@ export class OrbitError extends Error {
     this.detail = options.detail;
     this.hints = options.hints ?? [];
     this.retryable = options.retryable ?? false;
+    if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
   }
 }
 
@@ -106,7 +110,7 @@ export function toFriendlyError(err: unknown, context: { provider?: string } = {
     'UND_ERR_SOCKET',
   ]);
 
-  if (networkCodes.has(code) || /fetch failed|network|socket hang up/i.test(raw)) {
+  if (networkCodes.has(code) || /fetch failed|network|socket hang up|terminated|other side closed/i.test(raw)) {
     return new OrbitError(`Unable to reach${where}.`, {
       kind: 'network',
       detail: 'The request did not complete.',

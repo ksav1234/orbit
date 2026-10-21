@@ -1,6 +1,7 @@
 import type { ContentPart, Message, ToolCall, ToolDefinition } from '../providers/provider.js';
 import { shortId } from '../util/id.js';
 import { createLogger } from '../util/logger.js';
+import { clampChars } from '../util/format.js';
 import {
   compressToolResults,
   summarizeOlderTurns,
@@ -8,6 +9,12 @@ import {
   type Summarizer,
 } from './compaction.js';
 import { computeBudget, estimateMessageTokens, type Budget } from './tokenizer.js';
+import type { ArchiveReason } from './archive.js';
+
+/** Where entries go when compaction takes them out of the live context. */
+export interface ContextArchiver {
+  append(entries: readonly ContextEntry[], reason: ArchiveReason): void;
+}
 
 const log = createLogger('context');
 
@@ -57,6 +64,8 @@ export class ContextManager {
   private configuredReserve: number;
   /** How much room to give the user's own words when history is summarised. */
   private readonly instructionTokens: number;
+  /** Keeps what compaction removes, so it can still be recalled. */
+  private archiver: ContextArchiver | undefined;
 
   constructor(options: ContextManagerOptions) {
     this.window = options.contextWindow;
@@ -71,6 +80,10 @@ export class ContextManager {
   /** Never hold back more than a quarter of the window for the reply. */
   private reserveFor(window: number): number {
     return Math.min(this.configuredReserve, Math.floor(window * 0.25));
+  }
+
+  setArchiver(archiver: ContextArchiver | undefined): void {
+    this.archiver = archiver;
   }
 
   setSystemPrompt(prompt: string): void {
@@ -114,9 +127,10 @@ export class ContextManager {
     return this.push({ role: 'user', content });
   }
 
-  addAssistantMessage(text: string, toolCalls: ToolCall[] = []): ContextEntry {
+  addAssistantMessage(text: string, toolCalls: ToolCall[] = [], reasoning?: string): ContextEntry {
     const message: Message = { role: 'assistant', content: text };
     if (toolCalls.length > 0) message.toolCalls = toolCalls;
+    if (reasoning && toolCalls.length > 0) message.reasoning = reasoning;
     return this.push(message);
   }
 
@@ -140,7 +154,9 @@ export class ContextManager {
   addAttachments(parts: ContentPart[], note?: string): ContextEntry | null {
     if (parts.length === 0) return null;
     const content: ContentPart[] = note ? [{ type: 'text', text: note }, ...parts] : [...parts];
-    return this.push({ role: 'user', content });
+    // Tool output, not the user's words: compaction must not quote it back
+    // as a standing instruction.
+    return this.push({ role: 'user', content }, { generated: true });
   }
 
   /** A note the model should see, e.g. a denied permission or a cancellation. */
@@ -153,7 +169,7 @@ export class ContextManager {
   messages(): Message[] {
     const messages: Message[] = [];
     if (this.systemPrompt) messages.push({ role: 'system', content: this.systemPrompt });
-    for (const entry of this.entryList) messages.push(entry.message);
+    messages.push(...repairToolPairs(this.entryList.map((entry) => entry.message)));
     return messages;
   }
 
@@ -207,8 +223,15 @@ export class ContextManager {
     options.onEvent?.({ type: 'started', ratio: before.ratio });
     log.info('compacting context', { ratio: before.ratio, entries: this.entryList.length });
 
-    const compressed = compressToolResults(this.entryList, { keepRecent: 6 });
+    const compressed = compressToolResults(this.entryList, {
+      keepRecent: 6,
+      archived: this.archiver !== undefined,
+    });
     if (compressed.savedTokens > 0) {
+      this.archiver?.append(
+        this.entryList.filter((entry, index) => compressed.entries[index] !== entry),
+        'compressed',
+      );
       this.entryList = compressed.entries;
       options.onEvent?.({
         type: 'compressed-tools',
@@ -218,14 +241,20 @@ export class ContextManager {
     }
 
     let current = this.budget(options.tools);
-    if (current.ratio >= this.threshold * 0.95) {
+    if (options.force || current.ratio >= this.threshold * 0.95) {
       const summarized = await summarizeOlderTurns(this.entryList, {
         keepRecent: 8,
         summarizer: options.summarizer,
         signal: options.signal,
         instructionTokens: options.instructionTokens ?? this.instructionTokens,
+        archived: this.archiver !== undefined,
       });
       if (summarized.summary !== null) {
+        const kept = new Set(summarized.entries);
+        this.archiver?.append(
+          this.entryList.filter((entry) => !kept.has(entry)),
+          'summarized',
+        );
         this.entryList = summarized.entries;
         options.onEvent?.({
           type: 'summarized',
@@ -248,13 +277,89 @@ export class ContextManager {
   enforceHardLimit(tools: ToolDefinition[] = []): boolean {
     let trimmed = false;
     let guard = 0;
-    while (this.budget(tools).available <= 0 && this.entryList.length > 2 && guard++ < 100) {
-      this.entryList.shift();
+
+    // Shrink the largest tool results in place first: one oversized result is
+    // the usual cause, and dropping the request that asked for it is worse.
+    while (this.budget(tools).available <= 0 && guard++ < 100) {
+      let largest = -1;
+      for (let i = 0; i < this.entryList.length; i++) {
+        const entry = this.entryList[i]!;
+        if (entry.message.role !== 'tool' || typeof entry.message.content !== 'string') continue;
+        if (entry.message.content.length <= 2_000) continue;
+        if (largest === -1 || entry.tokens > this.entryList[largest]!.tokens) largest = i;
+      }
+      if (largest === -1) break;
+      const entry = this.entryList[largest]!;
+      this.archiver?.append([entry], 'trimmed');
+      const content = entry.message.content as string;
+      const clamped = clampChars(content, Math.max(2_000, Math.floor(content.length / 4)));
+      const message: Message = { ...entry.message, content: clamped.text };
+      this.entryList[largest] = {
+        ...entry,
+        message,
+        tokens: estimateMessageTokens(message),
+        compressed: true,
+      };
+      trimmed = true;
+    }
+
+    // Then drop the oldest entries, keeping any compaction summary at the
+    // front. Tool results left without their call are removed by
+    // repairToolPairs when messages are built.
+    while (this.budget(tools).available <= 0 && this.entryList.length > 2 && guard++ < 200) {
+      const first = this.entryList[0]?.synthetic ? 1 : 0;
+      if (this.entryList.length - first <= 2) break;
+      // Splice outside the optional call: `archiver?.append(splice())` would
+      // skip the splice itself when there is no archiver.
+      const dropped = this.entryList.splice(first, 1);
+      while (this.entryList[first]?.message.role === 'tool') dropped.push(...this.entryList.splice(first, 1));
+      this.archiver?.append(dropped, 'trimmed');
       trimmed = true;
     }
     if (trimmed) log.warn('hard context limit reached; oldest messages dropped');
     return trimmed;
   }
+}
+
+/**
+ * Providers reject a tool call with no result, and a result with no call.
+ * A cancelled turn, a crash mid-batch or a hard trim can leave either behind,
+ * and once persisted that history would fail every request of the session.
+ * Repair it on the way out rather than trusting every writer to be perfect.
+ */
+export function repairToolPairs(messages: Message[]): Message[] {
+  const out: Message[] = [];
+  let open: ToolCall[] = [];
+  let answered = new Set<string>();
+
+  const closeOpen = () => {
+    for (const call of open) {
+      if (answered.has(call.id)) continue;
+      out.push({
+        role: 'tool',
+        toolCallId: call.id,
+        name: call.name,
+        content: 'Not run: the turn was interrupted before this tool call executed.',
+      });
+    }
+    open = [];
+    answered = new Set();
+  };
+
+  for (const message of messages) {
+    if (message.role === 'tool') {
+      const known = open.some((call) => call.id === message.toolCallId);
+      if (!known || answered.has(message.toolCallId ?? '')) continue; // orphan or duplicate
+      answered.add(message.toolCallId ?? '');
+      out.push(message);
+      continue;
+    }
+    closeOpen();
+    out.push(message);
+    if (message.role === 'assistant' && message.toolCalls?.length) open = [...message.toolCalls];
+  }
+  closeOpen();
+  return out;
 }
 
 export type { ContextEntry } from './compaction.js';

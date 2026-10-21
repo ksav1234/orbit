@@ -92,8 +92,11 @@ export function parseCommandFile(raw: string): { description: string; body: stri
 export function renderTemplate(template: string, args: string): string {
   const parts = args.trim().length > 0 ? args.trim().split(/\s+/) : [];
 
-  let out = template.replace(/\$ARGUMENTS\b/g, args.trim());
-  out = out.replace(/\$(\d)\b/g, (_match, digit: string) => parts[Number(digit) - 1] ?? '');
+  // One pass with a function replacer: the user's text is inserted literally
+  // (no `$&` expansion) and is never itself scanned for `$1`.
+  let out = template.replace(/\$ARGUMENTS\b|\$(\d)\b/g, (_match, digit: string | undefined) =>
+    digit === undefined ? args.trim() : (parts[Number(digit) - 1] ?? ''),
+  );
 
   // A command with no placeholder still gets the arguments, appended, so
   // `/review src/auth.ts` works whether or not the author used $ARGUMENTS.

@@ -1,4 +1,5 @@
-import { OrbitError, isCancellation } from '../util/errors.js';
+import { OrbitError, isCancellation, toFriendlyError } from '../util/errors.js';
+import { redact } from '../util/redact.js';
 import { createLogger } from '../util/logger.js';
 import { httpErrorFor, parseSSE, rawRequest } from './http.js';
 import {
@@ -175,6 +176,8 @@ export class AnthropicProvider implements AIProvider {
     let usage: Usage | undefined;
     let finishReason: FinishReason = 'stop';
     let model = request.model;
+    // A stream that closes before message_stop was cut off, not finished.
+    let sawStop = false;
 
     try {
       for await (const message of parseSSE(response, request.signal)) {
@@ -243,13 +246,20 @@ export class AnthropicProvider implements AIProvider {
             usage = mergeUsage(usage, event.usage);
             if (event.delta?.stop_reason) {
               finishReason = mapStopReason(String(event.delta.stop_reason));
+              sawStop = true;
             }
             break;
           }
+          case 'message_stop': {
+            sawStop = true;
+            break;
+          }
           case 'error': {
+            const type = String(event.error?.type ?? '');
             throw new OrbitError(`${this.name} reported an error mid-stream.`, {
-              kind: 'provider',
-              detail: String(event.error?.message ?? 'unknown'),
+              kind: type === 'rate_limit_error' ? 'rate-limit' : 'provider',
+              detail: redact(String(event.error?.message ?? 'unknown')),
+              retryable: ['overloaded_error', 'api_error', 'rate_limit_error'].includes(type),
             });
           }
           default:
@@ -258,7 +268,14 @@ export class AnthropicProvider implements AIProvider {
       }
     } catch (error) {
       if (isCancellation(error) || request.signal?.aborted) finishReason = 'cancelled';
-      else throw error;
+      else throw toFriendlyError(error, { provider: this.name });
+    }
+
+    if (!sawStop && finishReason !== 'cancelled' && !request.signal?.aborted) {
+      throw new OrbitError(`${this.name} closed the stream before the response finished.`, {
+        kind: 'network',
+        retryable: true,
+      });
     }
 
     for (const call of toolCalls) yield { type: 'tool-call', call };
@@ -302,6 +319,12 @@ function mapStopReason(reason: string): FinishReason {
       return 'tool_calls';
     case 'refusal':
       return 'content_filter';
+    case 'model_context_window_exceeded':
+      return 'length';
+    // The server paused a long turn and expects it to be continued: the
+    // answer is incomplete, which is what 'length' tells the caller.
+    case 'pause_turn':
+      return 'length';
     default:
       return 'stop';
   }
@@ -319,10 +342,15 @@ function mergeUsage(
     | undefined,
 ): Usage | undefined {
   if (!incoming) return current;
-  const promptTokens = incoming.input_tokens ?? current?.promptTokens ?? 0;
   const completionTokens = incoming.output_tokens ?? current?.completionTokens ?? 0;
   const cachedTokens = incoming.cache_read_input_tokens ?? current?.cachedTokens;
   const cacheWriteTokens = incoming.cache_creation_input_tokens ?? current?.cacheWriteTokens;
+  // Anthropic's input_tokens excludes cache reads and writes; Orbit's
+  // promptTokens counts every input token, cached or not.
+  const promptTokens =
+    incoming.input_tokens !== undefined
+      ? incoming.input_tokens + (cachedTokens ?? 0) + (cacheWriteTokens ?? 0)
+      : (current?.promptTokens ?? 0);
 
   return {
     promptTokens,
@@ -352,7 +380,7 @@ function toBlocks(content: ContentPart[], allowImages: boolean): Array<Record<st
       };
     }
     return { type: 'text', text: part.text };
-  });
+  }).filter((block) => block.type !== 'text' || block.text !== '');
 }
 
 function toAnthropicMessage(message: Message, allowImages: boolean): Record<string, unknown> {
@@ -385,7 +413,9 @@ function toAnthropicMessage(message: Message, allowImages: boolean): Record<stri
     }
   }
 
-  return { role: message.role, content: blocks.length > 0 ? blocks : [{ type: 'text', text: '' }] };
+  // Anthropic rejects empty text blocks outright, which would poison every
+  // later request in the session.
+  return { role: message.role, content: blocks.length > 0 ? blocks : [{ type: 'text', text: '(empty)' }] };
 }
 
 /** Anthropic rejects consecutive messages with the same role; merge their blocks. */

@@ -6,6 +6,7 @@ import { defineTool, toolError, toolOk, type Tool, type ToolContext, type ToolRe
 import { isCommandAvailable, runCommand } from '../util/process.js';
 import { matchesGlob } from '../util/glob.js';
 import { looksBinary } from './filesystem.js';
+import { isSensitivePath } from '../permissions/sandbox.js';
 import { pluralize, truncateWidth } from '../util/format.js';
 import { createLogger } from '../util/logger.js';
 
@@ -42,7 +43,7 @@ export const searchFilesTool: Tool = defineTool({
   permission: 'search',
   readOnly: true,
   async execute(args, context) {
-    const resolved = context.sandbox.resolve(args.path);
+    const resolved = await context.sandbox.resolveReal(args.path);
     const limit = args.max_results ?? context.config.maxSearchResults;
 
     let matches: SearchMatch[];
@@ -51,6 +52,8 @@ export const searchFilesTool: Tool = defineTool({
     if (await isCommandAvailable('rg')) {
       engine = 'ripgrep';
       matches = await ripgrepSearch(args, resolved.absolute, limit, context);
+      // Credentials files are only shared through read_file, which asks first.
+      matches = matches.filter((m) => !isSensitivePath(path.resolve(context.sandbox.root, m.file)));
     } else {
       engine = 'builtin';
       matches = await builtinSearch(args, resolved.absolute, limit, context);
@@ -167,6 +170,7 @@ async function builtinSearch(
     if (context.signal.aborted || matches.length >= limit) break;
     const relative = path.relative(context.sandbox.root, file).split(path.sep).join('/');
     if (args.glob && !matchesGlob(relative, args.glob)) continue;
+    if (isSensitivePath(file)) continue;
 
     let buffer: Buffer;
     try {
@@ -216,16 +220,18 @@ export const findFilesTool: Tool = defineTool({
   permission: 'search',
   readOnly: true,
   async execute(args, context) {
-    const resolved = context.sandbox.resolve(args.path);
-    const found: string[] = [];
+    const resolved = await context.sandbox.resolveReal(args.path);
+    let found: string[] = [];
 
     for await (const file of walkFiles(resolved.absolute, context)) {
-      if (context.signal.aborted || found.length >= args.max_results) break;
+      if (context.signal.aborted) break;
       const relative = path.relative(context.sandbox.root, file).split(path.sep).join('/');
       if (matchesGlob(relative, args.pattern)) found.push(relative);
     }
 
+    // Sort before capping, so the result really is the alphabetically first N.
     found.sort((a, b) => a.localeCompare(b));
+    found = found.slice(0, args.max_results);
 
     if (found.length === 0) {
       const summary = `No files match ${args.pattern}`;

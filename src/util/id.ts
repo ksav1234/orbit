@@ -16,9 +16,13 @@ export function slugify(input: string, maxWords = 4): string {
     .slice(0, 48);
 }
 
-/** Session ids read like `2026-08-29-auth-fix-3f2a`. */
+/**
+ * Session ids read like `2026-08-29-auth-fix-3f2a9c01`. The checkpoint index is
+ * named after the id, so two same-day sessions with the same title must not
+ * collide: 32 random bits, not 16.
+ */
 export function sessionId(title?: string): string {
   const date = new Date().toISOString().slice(0, 10);
   const slug = slugify(title ?? '') || 'session';
-  return `${date}-${slug}-${shortId(2)}`;
+  return `${date}-${slug}-${shortId(4)}`;
 }

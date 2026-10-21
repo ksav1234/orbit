@@ -1,4 +1,5 @@
-import { OrbitError, isCancellation } from '../util/errors.js';
+import { OrbitError, isCancellation, toFriendlyError } from '../util/errors.js';
+import { redact } from '../util/redact.js';
 import { createLogger } from '../util/logger.js';
 import { httpErrorFor, parseSSE, rawRequest } from './http.js';
 import {
@@ -168,6 +169,7 @@ export class GeminiProvider implements AIProvider {
     let usage: Usage | undefined;
     let finishReason: FinishReason = 'stop';
     let callIndex = 0;
+    let sawFinish = false;
 
     try {
       for await (const message of parseSSE(response, request.signal)) {
@@ -181,9 +183,18 @@ export class GeminiProvider implements AIProvider {
         }
 
         if (chunk.error) {
+          const status = String(chunk.error?.status ?? '');
           throw new OrbitError(`${this.name} reported an error mid-stream.`, {
+            kind: status === 'RESOURCE_EXHAUSTED' ? 'rate-limit' : 'provider',
+            detail: redact(String(chunk.error?.message ?? 'unknown')),
+            retryable: ['UNAVAILABLE', 'INTERNAL', 'RESOURCE_EXHAUSTED', 'DEADLINE_EXCEEDED'].includes(status),
+          });
+        }
+
+        if (chunk.promptFeedback?.blockReason) {
+          throw new OrbitError(`${this.name} blocked the prompt.`, {
             kind: 'provider',
-            detail: String(chunk.error?.message ?? 'unknown'),
+            detail: `Block reason: ${String(chunk.promptFeedback.blockReason)}`,
           });
         }
 
@@ -221,6 +232,7 @@ export class GeminiProvider implements AIProvider {
               id,
               name: String(part.functionCall.name),
               arguments: (part.functionCall.args ?? {}) as Record<string, unknown>,
+              ...(typeof part.thoughtSignature === 'string' ? { signature: part.thoughtSignature } : {}),
             };
             toolCalls.push(call);
             yield { type: 'tool-call-start', id, name: call.name };
@@ -228,12 +240,26 @@ export class GeminiProvider implements AIProvider {
         }
 
         if (candidate.finishReason) {
+          sawFinish = true;
+          if (candidate.finishReason === 'MALFORMED_FUNCTION_CALL') {
+            throw new OrbitError(`${this.name} produced a malformed tool call.`, {
+              kind: 'provider',
+              retryable: true,
+            });
+          }
           finishReason = mapFinishReason(String(candidate.finishReason), toolCalls.length > 0);
         }
       }
     } catch (error) {
       if (isCancellation(error) || request.signal?.aborted) finishReason = 'cancelled';
-      else throw error;
+      else throw toFriendlyError(error, { provider: this.name });
+    }
+
+    if (!sawFinish && finishReason !== 'cancelled' && !request.signal?.aborted) {
+      throw new OrbitError(`${this.name} closed the stream before the response finished.`, {
+        kind: 'network',
+        retryable: true,
+      });
     }
 
     for (const call of toolCalls) yield { type: 'tool-call', call };
@@ -261,6 +287,9 @@ function mapFinishReason(reason: string, hasTools: boolean): FinishReason {
     case 'SAFETY':
     case 'RECITATION':
     case 'PROHIBITED_CONTENT':
+    case 'BLOCKLIST':
+    case 'SPII':
+    case 'IMAGE_SAFETY':
       return 'content_filter';
     default:
       return hasTools ? 'tool_calls' : 'stop';
@@ -306,10 +335,14 @@ function toGeminiContent(message: Message, allowImages: boolean): Record<string,
   }
 
   for (const call of message.toolCalls ?? []) {
-    parts.push({ functionCall: { name: call.name, args: call.arguments ?? {} } });
+    parts.push({
+      functionCall: { name: call.name, args: call.arguments ?? {} },
+      // Gemini 3 rejects a replayed function call that lost its signature.
+      ...(call.signature ? { thoughtSignature: call.signature } : {}),
+    });
   }
 
-  if (parts.length === 0) parts.push({ text: '' });
+  if (parts.length === 0) parts.push({ text: '(empty)' });
   return { role: message.role === 'assistant' ? 'model' : 'user', parts };
 }
 
@@ -351,7 +384,20 @@ export function sanitizeSchema(schema: JSONSchema): JSONSchema {
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
       if (DROP.has(key)) continue;
-      out[key] = walk(value);
+      if (key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)) {
+        // Keys here are parameter names, not schema keywords: a parameter
+        // called "default" must survive.
+        out[key] = Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).map(([name, sub]) => [name, walk(sub)]),
+        );
+      } else if (key === 'type' && Array.isArray(value)) {
+        // Gemini wants a single type plus `nullable`, not a type union.
+        const types = value.filter((t) => t !== 'null');
+        out.type = types[0] ?? 'string';
+        if (types.length < value.length) out.nullable = true;
+      } else {
+        out[key] = walk(value);
+      }
     }
     return out;
   };

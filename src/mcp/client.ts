@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { childEnv } from '../util/env.js';
-import { OrbitError } from '../util/errors.js';
+import { CancelledError, OrbitError } from '../util/errors.js';
 import { prepareSpawn } from '../util/process.js';
 import { createLogger } from '../util/logger.js';
 import type { McpServerConfig } from '../config/schema.js';
@@ -19,7 +19,7 @@ interface JsonRpcRequest {
 
 interface JsonRpcResponse {
   jsonrpc: '2.0';
-  id?: number;
+  id?: number | string | null;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
   method?: string;
@@ -109,6 +109,14 @@ export class McpClient {
       });
     }
 
+    // A server that dies between calls turns the next write into EPIPE, which
+    // would otherwise be an uncaught exception.
+    this.child.stdin?.on('error', (error) => {
+      log.warn('mcp stdin error', { id: this.id, error: error.message });
+      this.closed = true;
+      this.failAll(new OrbitError(`MCP server "${this.id}" closed its input: ${error.message}`, { kind: 'tool' }));
+    });
+
     this.child.stdout?.setEncoding('utf8');
     this.child.stdout?.on('data', (chunk: string) => this.onData(chunk));
 
@@ -146,8 +154,12 @@ export class McpClient {
     return this.tools;
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<McpCallResult> {
-    const result = (await this.request('tools/call', { name, arguments: args })) as {
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<McpCallResult> {
+    const result = (await this.request('tools/call', { name, arguments: args }, signal)) as {
       content?: McpContentBlock[];
       isError?: boolean;
     };
@@ -191,7 +203,13 @@ export class McpClient {
       return;
     }
 
-    if (typeof message.id !== 'number') return; // A notification from the server.
+    if (message.method !== undefined) {
+      // A request or notification from the server. Its ids are the server's
+      // own and must never be matched against ours.
+      if (message.id !== undefined && message.id !== null) this.answerServerRequest(message);
+      return;
+    }
+    if (typeof message.id !== 'number') return;
 
     const pending = this.pending.get(message.id);
     if (!pending) return;
@@ -210,17 +228,46 @@ export class McpClient {
     pending.resolve(message.result);
   }
 
-  private request(method: string, params: unknown): Promise<unknown> {
+  /** Orbit offers no client capabilities beyond ping; refuse the rest. */
+  private answerServerRequest(message: JsonRpcResponse): void {
+    if (!this.child?.stdin || this.closed) return;
+    const reply =
+      message.method === 'ping'
+        ? { jsonrpc: '2.0', id: message.id, result: {} }
+        : { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } };
+    this.child.stdin.write(`${JSON.stringify(reply)}\n`);
+  }
+
+  private request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
     if (!this.child?.stdin || this.closed) {
       return Promise.reject(
         new OrbitError(`MCP server "${this.id}" is not running.`, { kind: 'tool' }),
       );
     }
+    if (signal?.aborted) return Promise.reject(new CancelledError());
 
     const id = this.nextId++;
     const payload: JsonRpcRequest = { jsonrpc: '2.0', id, method, params };
 
-    return new Promise((resolve, reject) => {
+    return new Promise((resolveRaw, rejectRaw) => {
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        this.notify('notifications/cancelled', { requestId: id, reason: 'Cancelled by the user' });
+        rejectRaw(new CancelledError());
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const resolve = (value: unknown) => {
+        signal?.removeEventListener('abort', onAbort);
+        resolveRaw(value);
+      };
+      const reject = (error: unknown) => {
+        signal?.removeEventListener('abort', onAbort);
+        rejectRaw(error);
+      };
+
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(

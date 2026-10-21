@@ -1,6 +1,6 @@
 import React, { useReducer, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
-import { isSafeToReplayIntoApproval, useBufferedInput } from '../input-buffer.js';
+import { dropLastCodePoint, isSafeToReplayIntoApproval, useBufferedInput } from '../input-buffer.js';
 import { useTheme } from '../context.js';
 import { DiffView } from './DiffView.js';
 import type { PermissionChoice, PermissionRequest } from '../../permissions/manager.js';
@@ -16,11 +16,26 @@ export interface PermissionPromptProps {
   onDecide: (choice: PermissionChoice, instruction?: string, hunks?: number[]) => void;
 }
 
+const requestKeys = new WeakMap<PermissionRequest, number>();
+let nextRequestKey = 0;
+
 /**
  * Modal approval prompt. Destructive requests never offer a session-wide grant,
  * so a single keystroke can never widen permission beyond one operation.
+ *
+ * Keyed per request: if one request replaces another without an unmount in
+ * between, a half-typed instruction or hunk selection must not carry over.
  */
-export function PermissionPrompt({
+export function PermissionPrompt(props: PermissionPromptProps): React.ReactElement {
+  let key = requestKeys.get(props.request);
+  if (key === undefined) {
+    key = nextRequestKey++;
+    requestKeys.set(props.request, key);
+  }
+  return <PermissionPromptBody key={key} {...props} />;
+}
+
+function PermissionPromptBody({
   request,
   columns,
   onDecide,
@@ -73,7 +88,7 @@ export function PermissionPrompt({
         return;
       }
       if (key.backspace || key.delete) {
-        setInstruction(current.slice(0, -1));
+        setInstruction(dropLastCodePoint(current));
         return;
       }
       if (input && !key.ctrl && !key.meta) {

@@ -76,6 +76,14 @@ export const AgentConfigSchema = z.object({
   rememberLessons: z.boolean().default(true),
   /** Prompt budget for those remembered lessons. */
   lessonTokens: z.number().int().min(0).max(8_000).default(600),
+  /**
+   * Remember how this project is built and checked — which test, type-check
+   * and lint commands work, which do not exist — learned from commands Orbit
+   * actually ran. Per workspace, under `~/.orbit`.
+   */
+  rememberFacts: z.boolean().default(true),
+  /** Prompt budget for those project facts. */
+  factTokens: z.number().int().min(0).max(4_000).default(400),
 });
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
 
@@ -201,6 +209,8 @@ export type SubagentConfig = z.infer<typeof SubagentConfigSchema>;
 export const PricingEntrySchema = z.object({
   inputPerMillion: z.number().min(0),
   outputPerMillion: z.number().min(0),
+  /** Rate for prompt tokens served from the provider's cache, if it differs. */
+  cachedInputPerMillion: z.number().min(0).optional(),
   currency: z.string().default('USD'),
 });
 export type PricingEntry = z.infer<typeof PricingEntrySchema>;

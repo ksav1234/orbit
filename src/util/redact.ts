@@ -9,10 +9,18 @@ const SECRET_PATTERNS: Array<{ re: RegExp; replace: string }> = [
   { re: /\bsk-or-v1-[A-Za-z0-9_-]{16,}\b/g, replace: 'sk-or-v1-***' },
   { re: /\bnvapi-[A-Za-z0-9_-]{16,}\b/g, replace: 'nvapi-***' },
   { re: /\bAIza[0-9A-Za-z_-]{20,}\b/g, replace: 'AIza***' },
-  { re: /\bghp_[A-Za-z0-9]{20,}\b/g, replace: 'ghp_***' },
+  { re: /\bgsk_[A-Za-z0-9]{20,}\b/g, replace: 'gsk_***' },
+  { re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replace: 'gh*_***' },
+  { re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, replace: 'github_pat_***' },
+  { re: /\bhf_[A-Za-z0-9]{20,}\b/g, replace: 'hf_***' },
+  { re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, replace: 'AKIA***' },
   { re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, replace: 'xox*-***' },
+  // JSON Web Tokens: three base64url segments, the first an encoded `{"`.
+  { re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, replace: 'jwt-***' },
   // Headers.
   { re: /(authorization"?\s*[:=]\s*"?)(bearer\s+)?[^"\s,}]+/gi, replace: '$1***' },
+  // A bare bearer token, as in error text or a pasted curl command.
+  { re: /\b(bearer\s+)[A-Za-z0-9._~+/-]{10,}=*/gi, replace: '$1***' },
   { re: /(x-api-key"?\s*[:=]\s*"?)[^"\s,}]+/gi, replace: '$1***' },
   // Generic key/value assignments.
   {
@@ -48,18 +56,25 @@ export function redact(input: string): string {
   return out;
 }
 
+/**
+ * Key names whose values are secret, matched anywhere in the name so that
+ * `accessToken`, `clientSecret` and `x-goog-api-key` are all covered. `token`
+ * only counts at the end: `promptTokens` and `tokenCount` are usage numbers.
+ */
+const SECRET_KEY =
+  /(api[-_]?key|token$|secret|password|passwd|authorization|cookie|credential|private[-_]?key|bearer)/i;
+
 /** Deep-redact an arbitrary value for logging. */
-export function redactValue<T>(value: T): T {
+export function redactValue<T>(value: T, seen: WeakSet<object> = new WeakSet()): T {
   if (typeof value === 'string') return redact(value) as unknown as T;
-  if (Array.isArray(value)) return value.map((v) => redactValue(v)) as unknown as T;
   if (value && typeof value === 'object') {
+    // A circular structure would otherwise recurse until the stack overflows.
+    if (seen.has(value)) return '[circular]' as unknown as T;
+    seen.add(value);
+    if (Array.isArray(value)) return value.map((v) => redactValue(v, seen)) as unknown as T;
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (/^(apikey|api_key|authorization|x-api-key|token|secret|password)$/i.test(k)) {
-        out[k] = '***';
-      } else {
-        out[k] = redactValue(v);
-      }
+      out[k] = SECRET_KEY.test(k) && v !== null && typeof v !== 'object' ? '***' : redactValue(v, seen);
     }
     return out as unknown as T;
   }

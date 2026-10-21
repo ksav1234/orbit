@@ -28,10 +28,20 @@ async function git(
   context: { cwd: string; signal?: AbortSignal },
   timeoutMs = 20_000,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null }> {
+  // A checkout's own .git/config must not run programs just because Orbit
+  // looked at it: fsmonitor runs on status, external diff/textconv on diff/log.
+  const [subcommand, ...rest] = args;
+  const safeArgs = [
+    '-c',
+    'core.fsmonitor=false',
+    ...(subcommand === 'diff' || subcommand === 'log' || subcommand === 'show'
+      ? [subcommand, '--no-ext-diff', '--no-textconv', ...rest]
+      : args),
+  ];
   try {
     const result = await runCommand({
       command: 'git',
-      args,
+      args: safeArgs,
       cwd: context.cwd,
       signal: context.signal,
       timeoutMs,

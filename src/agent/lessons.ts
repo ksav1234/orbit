@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { orbitPaths } from '../util/paths.js';
 import { createLogger } from '../util/logger.js';
 import { estimateTokens } from '../context/tokenizer.js';
+import { relevance, terms } from '../util/terms.js';
 
 const log = createLogger('lessons');
 
@@ -48,6 +49,10 @@ export class LessonStore {
   private lessons: Lesson[] = [];
   private dirty = false;
   private loaded = false;
+  /** Saves run one at a time; overlapping writes could interleave on disk. */
+  private saving: Promise<void> = Promise.resolve();
+  /** Lessons forgotten here, so a merge with the file does not bring them back. */
+  private removed = new Set<string>();
 
   private constructor(
     private readonly file: string,
@@ -66,12 +71,28 @@ export class LessonStore {
   async load(): Promise<void> {
     if (this.loaded) return;
     this.loaded = true;
+    let raw: string;
     try {
-      const parsed = LessonFileSchema.safeParse(JSON.parse(await fs.readFile(this.file, 'utf8')));
-      if (parsed.success) this.lessons = parsed.data.lessons;
+      raw = await fs.readFile(this.file, 'utf8');
     } catch {
       // Missing or unreadable. Lessons are an optimisation, never a dependency.
+      return;
     }
+    let parsed: ReturnType<typeof LessonFileSchema.safeParse> | null = null;
+    try {
+      parsed = LessonFileSchema.safeParse(JSON.parse(raw));
+    } catch {
+      parsed = null;
+    }
+    if (parsed?.success) {
+      this.lessons = parsed.data.lessons;
+      return;
+    }
+    // A damaged file is kept aside rather than silently replaced by the next
+    // save: it holds everything this workspace was ever taught.
+    const backup = `${this.file}.corrupt-${Date.now()}`;
+    await fs.copyFile(this.file, backup).catch(() => {});
+    log.warn('lessons file was unreadable; kept a copy', { backup });
   }
 
   list(): readonly Lesson[] {
@@ -96,7 +117,25 @@ export class LessonStore {
     const clipped = trimmed.length > MAX_TEXT ? `${trimmed.slice(0, MAX_TEXT)}…` : trimmed;
     const key = normalize(clipped);
 
-    const existing = this.lessons.findIndex((lesson) => normalize(lesson.text) === key);
+    // An empty key (nothing but punctuation) must not match every other one.
+    const existing = key ? this.lessons.findIndex((lesson) => normalize(lesson.text) === key) : -1;
+
+    // "Use npm" after "never use npm" is a change of mind, not a second rule:
+    // keeping both would hand the model a contradiction on every turn.
+    if (existing === -1 && key) {
+      const { core, negated } = polarity(clipped);
+      const contradicted = core
+        ? this.lessons.findIndex((lesson) => {
+            const other = polarity(lesson.text);
+            return other.core === core && other.negated !== negated;
+          })
+        : -1;
+      if (contradicted !== -1) {
+        const [old] = this.lessons.splice(contradicted, 1);
+        if (old) this.removed.add(normalize(old.text));
+      }
+    }
+
     if (existing !== -1) {
       // Move it to the end so the most recently reinforced advice survives
       // trimming, and refresh when it was last heard.
@@ -124,46 +163,115 @@ export class LessonStore {
     const index = position - 1;
     if (index < 0 || index >= this.lessons.length) return null;
     const [removed] = this.lessons.splice(index, 1);
+    if (removed) this.removed.add(normalize(removed.text));
     this.dirty = true;
     return removed ?? null;
   }
 
   clear(): number {
     const count = this.lessons.length;
+    for (const lesson of this.lessons) this.removed.add(normalize(lesson.text));
     this.lessons = [];
     this.dirty = count > 0;
     return count;
   }
 
-  async save(): Promise<void> {
+  save(): Promise<void> {
+    this.saving = this.saving.then(() => this.writeNow());
+    return this.saving;
+  }
+
+  private async writeNow(): Promise<void> {
     if (!this.dirty) return;
+    // Cleared before the write so a lesson added mid-write marks it dirty again.
+    this.dirty = false;
+    await this.mergeFromDisk();
+    const payload = { version: 1 as const, workspace: this.workspace, lessons: this.lessons };
+    // Write-then-rename: a crash mid-write leaves the old file, never half of one.
+    const temp = `${this.file}.${process.pid}.${Date.now().toString(36)}.tmp`;
     try {
       await fs.mkdir(path.dirname(this.file), { recursive: true });
-      const payload = { version: 1 as const, workspace: this.workspace, lessons: this.lessons };
-      await fs.writeFile(this.file, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-      this.dirty = false;
+      await fs.writeFile(temp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+      await fs.rename(temp, this.file);
     } catch (error) {
+      this.dirty = true;
+      await fs.rm(temp, { force: true }).catch(() => {});
       log.warn('could not save lessons', { error: String(error) });
     }
   }
 
   /**
-   * The block added to the system prompt, or empty when there is nothing to
-   * say. Newest last, within a token budget: recent advice is the advice most
-   * likely to still be true.
+   * Another Orbit window on the same workspace may have saved lessons since
+   * this one loaded. Keep theirs too, rather than the last writer winning.
    */
-  render(maxTokens = 600): string {
+  private async mergeFromDisk(): Promise<void> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(this.file, 'utf8');
+    } catch {
+      return;
+    }
+    let parsed: ReturnType<typeof LessonFileSchema.safeParse>;
+    try {
+      parsed = LessonFileSchema.safeParse(JSON.parse(raw));
+    } catch {
+      return;
+    }
+    if (!parsed.success) return;
+    const known = new Set(this.lessons.map((lesson) => normalize(lesson.text)));
+    const theirs = parsed.data.lessons.filter((lesson) => {
+      const key = normalize(lesson.text);
+      return !known.has(key) && !this.removed.has(key);
+    });
+    if (theirs.length === 0) return;
+    this.lessons = [...this.lessons, ...theirs]
+      .sort((a, b) => a.at.localeCompare(b.at))
+      .slice(-MAX_LESSONS);
+  }
+
+  /** Whether every lesson fits the budget, so the choice cannot depend on the request. */
+  fitsIn(maxTokens = 600): boolean {
+    return this.lessons.reduce((sum, lesson) => sum + estimateTokens(`- ${lesson.text}`), 0) <= maxTokens;
+  }
+
+  /**
+   * The block added to the system prompt, or empty when there is nothing to
+   * say, within a token budget.
+   *
+   * While everything fits, everything is included and the block is the same
+   * on every turn, which keeps the prompt cache warm. Once it does not, the
+   * lessons that bear on `query` (the current request) are chosen first and
+   * the rest of the room goes to the most recent ones: with fifty lessons
+   * stored, the rule about deploying matters when deploying, not because it
+   * happened to be said last week.
+   */
+  render(maxTokens = 600, query?: string): string {
     if (this.lessons.length === 0) return '';
 
-    const chosen: string[] = [];
+    const cost = (lesson: Lesson) => estimateTokens(`- ${lesson.text}`);
+    const picked = new Set<number>();
     let used = 0;
-    for (let i = this.lessons.length - 1; i >= 0; i--) {
-      const line = `- ${this.lessons[i]!.text}`;
-      const cost = estimateTokens(line);
-      if (used + cost > maxTokens) break;
-      chosen.unshift(line);
-      used += cost;
+    const take = (index: number): void => {
+      const lesson = this.lessons[index]!;
+      if (picked.has(index) || used + cost(lesson) > maxTokens) return;
+      picked.add(index);
+      used += cost(lesson);
+    };
+
+    if (!this.fitsIn(maxTokens) && query?.trim()) {
+      const queryTerms = terms(query);
+      const ranked = this.lessons
+        .map((lesson, index) => ({
+          index,
+          score: relevance(queryTerms, `${lesson.text} ${lesson.about ?? ''}`),
+        }))
+        .filter((item) => item.score > 0)
+        .sort((a, b) => b.score - a.score || b.index - a.index);
+      for (const item of ranked) take(item.index);
     }
+    for (let i = this.lessons.length - 1; i >= 0; i--) take(i);
+
+    const chosen = [...picked].sort((a, b) => a - b).map((index) => `- ${this.lessons[index]!.text}`);
     if (chosen.length === 0) return '';
 
     return [
@@ -181,11 +289,29 @@ export class LessonStore {
 
 /** Compare lessons on meaning, not punctuation or casing. */
 function normalize(text: string): string {
+  // Letters and digits in any script: an ASCII-only filter reduced every
+  // Hindi or Chinese lesson to the same empty key.
   return text
     .toLowerCase()
-    .replace(/[^a-z0-9 ]/g, '')
+    .replace(/[^\p{L}\p{N} ]/gu, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const NEGATIONS = new Set(['never', 'dont', 'not', 'no', 'avoid', 'stop', 'without']);
+const FILLER = new Set(['always', 'do', 'please', 'should', 'must', 'you', 'ever', 'from', 'now', 'on', 'in', 'future']);
+
+/** A lesson's subject without its yes/no, to spot a reversal of an earlier rule. */
+function polarity(text: string): { core: string; negated: boolean } {
+  const words = normalize(text).split(' ').filter(Boolean);
+  let negated = false;
+  const core: string[] = [];
+  for (const word of words) {
+    if (NEGATIONS.has(word)) negated = !negated;
+    else if (!FILLER.has(word)) core.push(word);
+  }
+  // Too little left to be sure two lessons are about the same thing.
+  return { core: core.length >= 2 ? core.join(' ') : '', negated };
 }
 
 /**

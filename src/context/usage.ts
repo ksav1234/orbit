@@ -90,20 +90,45 @@ export class UsageTracker {
   private turns: TurnUsage[] = [];
   private loaded = false;
   private dirty = false;
+  /**
+   * What this process added since the file was last read. Saving merges these
+   * into whatever is on disk now, so two Orbit processes do not overwrite each
+   * other's lifetime totals.
+   */
+  private deltas: Record<string, ModelUsage> = {};
+  /** Set by reset(): the next save replaces the file rather than merging. */
+  private replaceOnSave = false;
+  /** Running totals, kept separately: `turns` is capped for the stats window. */
+  private session: UsageTotals = {
+      promptTokens: 0,
+      completionTokens: 0,
+      cachedTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 0,
+      requests: 0,
+    };
+  /** Per-model session usage, for session cost; also uncapped. */
+  private sessionByKey = new Map<string, { prompt: number; completion: number; cached: number }>();
 
   get path(): string {
     return path.join(orbitPaths.root, 'usage.json');
   }
 
   async load(): Promise<void> {
+    const disk = await this.readDisk();
+    if (disk) this.file = disk;
+    this.loaded = true;
+  }
+
+  private async readDisk(): Promise<UsageFile | null> {
     try {
       const raw = await fs.readFile(this.path, 'utf8');
       const parsed = UsageFileSchema.safeParse(JSON.parse(raw));
-      if (parsed.success) this.file = parsed.data;
+      return parsed.success ? parsed.data : null;
     } catch {
       // A missing or unreadable usage file is not an error worth surfacing.
+      return null;
     }
-    this.loaded = true;
   }
 
   /**
@@ -116,40 +141,37 @@ export class UsageTracker {
 
     const key = `${turn.provider}:${turn.model}`;
     const now = new Date().toISOString();
-    const existing = this.file.models[key];
-
-    this.file.models[key] = {
-      promptTokens: (existing?.promptTokens ?? 0) + turn.promptTokens,
-      completionTokens: (existing?.completionTokens ?? 0) + turn.completionTokens,
-      cachedTokens: (existing?.cachedTokens ?? 0) + (turn.cachedTokens ?? 0),
-      reasoningTokens: (existing?.reasoningTokens ?? 0) + (turn.reasoningTokens ?? 0),
-      requests: (existing?.requests ?? 0) + 1,
-      firstUsed: existing?.firstUsed ?? now,
+    const delta: ModelUsage = {
+      promptTokens: turn.promptTokens,
+      completionTokens: turn.completionTokens,
+      cachedTokens: turn.cachedTokens ?? 0,
+      reasoningTokens: turn.reasoningTokens ?? 0,
+      requests: 1,
+      firstUsed: now,
       lastUsed: now,
     };
+    this.file.models[key] = addUsage(this.file.models[key], delta);
+    this.deltas[key] = addUsage(this.deltas[key], delta);
     this.dirty = true;
+
+    this.session = {
+      promptTokens: this.session.promptTokens + turn.promptTokens,
+      completionTokens: this.session.completionTokens + turn.completionTokens,
+      cachedTokens: this.session.cachedTokens + (turn.cachedTokens ?? 0),
+      reasoningTokens: this.session.reasoningTokens + (turn.reasoningTokens ?? 0),
+      totalTokens: this.session.totalTokens + turn.promptTokens + turn.completionTokens,
+      requests: this.session.requests + 1,
+    };
+    const byKey = this.sessionByKey.get(key) ?? { prompt: 0, completion: 0, cached: 0 };
+    byKey.prompt += turn.promptTokens;
+    byKey.completion += turn.completionTokens;
+    byKey.cached += turn.cachedTokens ?? 0;
+    this.sessionByKey.set(key, byKey);
   }
 
   /** Usage for this process only. */
   sessionTotals(): UsageTotals {
-    return this.turns.reduce<UsageTotals>(
-      (totals, turn) => ({
-        promptTokens: totals.promptTokens + turn.promptTokens,
-        completionTokens: totals.completionTokens + turn.completionTokens,
-        cachedTokens: totals.cachedTokens + (turn.cachedTokens ?? 0),
-        reasoningTokens: totals.reasoningTokens + (turn.reasoningTokens ?? 0),
-        totalTokens: totals.totalTokens + turn.promptTokens + turn.completionTokens,
-        requests: totals.requests + 1,
-      }),
-      {
-        promptTokens: 0,
-        completionTokens: 0,
-        cachedTokens: 0,
-        reasoningTokens: 0,
-        totalTokens: 0,
-        requests: 0,
-      },
-    );
+    return { ...this.session };
   }
 
   lifetimeTotals(): UsageTotals {
@@ -231,7 +253,22 @@ export class UsageTracker {
     if (!this.dirty) return;
     try {
       await ensureOrbitHome();
-      await writeFileAtomic(this.path, JSON.stringify(this.file, null, 2) + '\n', 0o600);
+      let next: UsageFile;
+      if (this.replaceOnSave) {
+        next = this.file;
+      } else {
+        // Re-read and add only what this process contributed, so totals
+        // another process saved in the meantime survive.
+        const disk = (await this.readDisk()) ?? { version: 1 as const, models: {} };
+        for (const [key, delta] of Object.entries(this.deltas)) {
+          disk.models[key] = addUsage(disk.models[key], delta);
+        }
+        next = disk;
+      }
+      await writeFileAtomic(this.path, JSON.stringify(next, null, 2) + '\n', 0o600);
+      this.file = next;
+      this.deltas = {};
+      this.replaceOnSave = false;
       this.dirty = false;
     } catch (error) {
       log.warn('could not persist usage totals', { error: String(error) });
@@ -241,6 +278,17 @@ export class UsageTracker {
   async reset(): Promise<void> {
     this.file = { version: 1, models: {} };
     this.turns = [];
+    this.deltas = {};
+    this.session = {
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+    requests: 0,
+  };
+    this.sessionByKey.clear();
+    this.replaceOnSave = true;
     this.dirty = true;
     await this.save();
   }
@@ -255,14 +303,15 @@ export class UsageTracker {
    * Models without a configured price are listed instead of guessed at.
    */
   estimateCost(pricing: PricingConfig, scope: 'session' | 'lifetime' = 'lifetime'): CostEstimate {
-    const entries: Array<{ key: string; prompt: number; completion: number }> =
+    const entries: Array<{ key: string; prompt: number; completion: number; cached: number }> =
       scope === 'lifetime'
         ? this.byModel().map(({ key, usage }) => ({
             key,
             prompt: usage.promptTokens,
             completion: usage.completionTokens,
+            cached: usage.cachedTokens ?? 0,
           }))
-        : aggregateTurns(this.turns);
+        : [...this.sessionByKey.entries()].map(([key, value]) => ({ key, ...value }));
 
     let input = 0;
     let output = 0;
@@ -270,13 +319,22 @@ export class UsageTracker {
     const unpriced: string[] = [];
 
     for (const entry of entries) {
-      const price = pricing[entry.key] ?? pricing[entry.key.split(':').pop() ?? ''];
+      // Keys are `provider:model`, and model ids may contain colons themselves
+      // (`ollama:llama3:8b`), so only the first segment is the provider.
+      const colon = entry.key.indexOf(':');
+      const bareModel = colon === -1 ? entry.key : entry.key.slice(colon + 1);
+      const price = pricing[entry.key] ?? pricing[bareModel];
       if (!price) {
         if (entry.prompt + entry.completion > 0) unpriced.push(entry.key);
         continue;
       }
       currency = price.currency;
-      input += (entry.prompt / 1_000_000) * price.inputPerMillion;
+      // Cached input is billed at its own rate where one is configured;
+      // otherwise at the full input rate, as before.
+      const cached =
+        price.cachedInputPerMillion !== undefined ? Math.min(entry.cached, entry.prompt) : 0;
+      input += ((entry.prompt - cached) / 1_000_000) * price.inputPerMillion;
+      input += (cached / 1_000_000) * (price.cachedInputPerMillion ?? 0);
       output += (entry.completion / 1_000_000) * price.outputPerMillion;
     }
 
@@ -284,16 +342,17 @@ export class UsageTracker {
   }
 }
 
-function aggregateTurns(turns: TurnUsage[]): Array<{ key: string; prompt: number; completion: number }> {
-  const byKey = new Map<string, { prompt: number; completion: number }>();
-  for (const turn of turns) {
-    const key = `${turn.provider}:${turn.model}`;
-    const entry = byKey.get(key) ?? { prompt: 0, completion: 0 };
-    entry.prompt += turn.promptTokens;
-    entry.completion += turn.completionTokens;
-    byKey.set(key, entry);
-  }
-  return [...byKey.entries()].map(([key, value]) => ({ key, ...value }));
+function addUsage(existing: ModelUsage | undefined, delta: ModelUsage): ModelUsage {
+  if (!existing) return { ...delta };
+  return {
+    promptTokens: existing.promptTokens + delta.promptTokens,
+    completionTokens: existing.completionTokens + delta.completionTokens,
+    cachedTokens: (existing.cachedTokens ?? 0) + delta.cachedTokens,
+    reasoningTokens: (existing.reasoningTokens ?? 0) + delta.reasoningTokens,
+    requests: existing.requests + delta.requests,
+    firstUsed: existing.firstUsed < delta.firstUsed ? existing.firstUsed : delta.firstUsed,
+    lastUsed: existing.lastUsed > delta.lastUsed ? existing.lastUsed : delta.lastUsed,
+  };
 }
 
 export function formatCost(estimate: CostEstimate): string {

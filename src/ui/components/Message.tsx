@@ -291,7 +291,8 @@ export function splitFences(text: string): Block[] {
   };
 
   for (const line of lines) {
-    const fence = /^\s*```(\w*)\s*$/.exec(line);
+    // The info string can be `c++`, `ts title=x`, …; only its first word is the language.
+    const fence = /^\s*```(\S*).*$/.exec(line);
     if (fence) {
       if (inCode) {
         flush('code');
@@ -317,7 +318,8 @@ export function renderInline(
   colors: { primary: string; text: string },
 ): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const pattern = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)|(_[^_\n]+_)/g;
+  // `_italic_` only between non-word characters, so `my_var_name` stays intact.
+  const pattern = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)|((?<!\w)_[^_\n]+_(?!\w))/g;
   let lastIndex = 0;
   let key = 0;
 

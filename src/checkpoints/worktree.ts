@@ -10,7 +10,7 @@ const log = createLogger('checkpoints:worktree');
 
 /** What happened to a path between two snapshots. */
 export interface TreeChange {
-  /** Repo-relative, forward-slashed, as git reports it. */
+  /** Relative to the root passed in (not the repo root), forward-slashed. */
   path: string;
   status: 'added' | 'modified' | 'deleted';
 }
@@ -110,7 +110,12 @@ export async function diffTrees(
   before: string,
   after: string,
 ): Promise<TreeChange[]> {
-  const result = await git(['diff-tree', '-r', '--name-status', '-z', before, after], root);
+  // `--relative` limits the diff to `root` and reports paths relative to it, so
+  // a workspace that is a subdirectory of the repo maps back onto itself.
+  const result = await git(
+    ['diff-tree', '-r', '--relative', '--name-status', '-z', before, after],
+    root,
+  );
   if (!result.ok) return [];
 
   // `-z` gives NUL-separated status/path pairs, which is the only form that
@@ -141,7 +146,8 @@ export async function readTreeFile(
   maxBytes: number,
 ): Promise<{ content: Buffer } | { tooLarge: true } | undefined> {
   return new Promise((resolve) => {
-    const child = spawn('git', ['cat-file', 'blob', `${tree}:${filePath}`], {
+    // `tree:./path` resolves relative to the cwd, matching diffTrees' paths.
+    const child = spawn('git', ['cat-file', 'blob', `${tree}:./${filePath}`], {
       cwd: root,
       env: { ...process.env, ...GIT_ENV },
     });

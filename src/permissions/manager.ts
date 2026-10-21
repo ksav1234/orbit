@@ -49,8 +49,28 @@ export interface PermissionResult {
   selectedHunks?: number[];
 }
 
-/** The UI supplies this; it renders the prompt and resolves with the choice. */
-export type PermissionPrompter = (request: PermissionRequest) => Promise<PermissionChoice>;
+/**
+ * What the user decided, with anything they typed or picked alongside it.
+ * Carried on the answer itself rather than in shared state, so two checks in
+ * flight can never read each other's instruction or hunk selection.
+ */
+export interface PermissionAnswer {
+  choice: PermissionChoice;
+  /** The "do this instead" text, for `redirect`. */
+  instruction?: string;
+  /** Accepted hunk indices, for `partial`. */
+  hunks?: number[];
+}
+
+/**
+ * The UI supplies this; it renders the prompt and resolves with the choice.
+ * A bare choice is accepted for prompters with nothing more to say. The signal
+ * aborts when the turn is cancelled, and the prompt should then go away.
+ */
+export type PermissionPrompter = (
+  request: PermissionRequest,
+  signal?: AbortSignal,
+) => Promise<PermissionChoice | PermissionAnswer>;
 
 /**
  * Auto mode's approval rule. Returns true to approve without prompting;
@@ -136,7 +156,11 @@ export class PermissionManager {
     return `${request.category}:*`;
   }
 
-  async check(request: PermissionRequest): Promise<PermissionResult> {
+  /**
+   * Decide one request. Pass the turn's signal so a prompt still waiting when
+   * the turn is cancelled resolves as a denial instead of hanging.
+   */
+  async check(request: PermissionRequest, signal?: AbortSignal): Promise<PermissionResult> {
     const policy = this.decisionFor(request.category);
 
     if (policy === 'deny') {
@@ -154,11 +178,11 @@ export class PermissionManager {
         return { granted: true, choice: 'session' };
       }
       if (this.autoApprove(request)) return { granted: true, choice: 'auto' };
-      const choice = await this.prompt(request);
-      if (choice === 'deny') {
+      const { choice } = await this.prompt(request, signal);
+      if (choice !== 'once' && choice !== 'session' && choice !== 'auto') {
         return {
           granted: false,
-          choice,
+          choice: 'deny',
           reason: 'The user declined to share this sensitive file.',
         };
       }
@@ -177,7 +201,7 @@ export class PermissionManager {
 
     if (this.autoApprove(request)) return { granted: true, choice: 'auto' };
 
-    const choice = await this.prompt(request);
+    const { choice, instruction, hunks } = await this.prompt(request, signal);
     if (choice === 'deny') {
       return {
         granted: false,
@@ -190,13 +214,13 @@ export class PermissionManager {
       return {
         granted: false,
         choice,
-        reason: this.lastRedirect
-          ? `The user rejected this and asked for something different instead: "${this.lastRedirect}"`
+        reason: instruction?.trim()
+          ? `The user rejected this and asked for something different instead: "${instruction.trim()}"`
           : 'The user rejected this and wants a different approach.',
       };
     }
     if (choice === 'partial') {
-      const selected = this.lastHunkSelection ?? [];
+      const selected = hunks ? [...hunks] : [];
       if (selected.length === 0) {
         // Choosing nothing is a refusal, and saying so plainly beats writing an
         // unchanged file and calling it a success.
@@ -223,20 +247,6 @@ export class PermissionManager {
     return { granted: true, choice };
   }
 
-  /** Instruction captured by the UI's "edit instruction" option. */
-  private lastRedirect: string | null = null;
-
-  setRedirect(instruction: string | null): void {
-    this.lastRedirect = instruction?.trim() || null;
-  }
-
-  /** Hunks the UI's per-hunk picker settled on, read by the next `check`. */
-  private lastHunkSelection: number[] | null = null;
-
-  setHunkSelection(indices: number[] | null): void {
-    this.lastHunkSelection = indices ? [...indices] : null;
-  }
-
   /** Consult auto mode's rule, counting the approvals it grants. */
   private autoApprove(request: PermissionRequest): boolean {
     if (!this.autoApprover) return false;
@@ -254,17 +264,50 @@ export class PermissionManager {
     return approved;
   }
 
-  private async prompt(request: PermissionRequest): Promise<PermissionChoice> {
-    if (!this.interactive || !this.prompter) {
-      log.warn('permission required but no interactive prompter is attached', {
-        category: request.category,
-        tool: request.tool,
+  /** Prompts run one at a time: the UI can show only one, and must answer each. */
+  private promptQueue: Promise<unknown> = Promise.resolve();
+
+  private prompt(request: PermissionRequest, signal?: AbortSignal): Promise<PermissionAnswer> {
+    const run = async (): Promise<PermissionAnswer> => {
+      const prompter = this.prompter;
+      if (!this.interactive || !prompter) {
+        log.warn('permission required but no interactive prompter is attached', {
+          category: request.category,
+          tool: request.tool,
+        });
+        return { choice: 'deny' };
+      }
+      // Cancelled while waiting its turn in the queue: never show it.
+      if (signal?.aborted) return { choice: 'deny' };
+      log.debug('prompting for permission', { category: request.category, tool: request.tool });
+
+      const answered = prompter(request, signal).then(normalizeAnswer);
+      if (!signal) return answered;
+      // A prompter that ignores the signal must still not hold the turn open.
+      return new Promise<PermissionAnswer>((resolve, reject) => {
+        const onAbort = () => resolve({ choice: 'deny' });
+        signal.addEventListener('abort', onAbort, { once: true });
+        answered.then(
+          (answer) => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(answer);
+          },
+          (error: unknown) => {
+            signal.removeEventListener('abort', onAbort);
+            reject(error);
+          },
+        );
       });
-      return 'deny';
-    }
-    log.debug('prompting for permission', { category: request.category, tool: request.tool });
-    return this.prompter(request);
+    };
+
+    const result = this.promptQueue.then(run, run);
+    this.promptQueue = result.catch(() => {});
+    return result;
   }
+}
+
+function normalizeAnswer(answer: PermissionChoice | PermissionAnswer): PermissionAnswer {
+  return typeof answer === 'string' ? { choice: answer } : answer;
 }
 
 /**
@@ -273,14 +316,29 @@ export class PermissionManager {
  */
 export function targetForFile(root: string, absolutePath: string): string {
   const relative = path.relative(root, absolutePath);
-  return relative && !relative.startsWith('..') ? relative.split(path.sep).join('/') : absolutePath;
+  const outside =
+    relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative);
+  return relative && !outside ? relative.split(path.sep).join('/') : absolutePath;
 }
+
+/**
+ * Shell syntax that chains, substitutes or redirects. A command using any of it
+ * is keyed on its full text, so a grant for `npm test` never covers
+ * `npm test && curl x | sh`.
+ */
+const SHELL_META = /[;&|`<>\r\n]|\$\(/;
+const WINDOWS_META = /[\^%]/;
 
 /** Group commands by their program so repeated `npm test` runs share a grant. */
 export function targetForCommand(command: string): string {
   const trimmed = command.trim();
+  if (SHELL_META.test(trimmed) || (process.platform === 'win32' && WINDOWS_META.test(trimmed))) {
+    return trimmed;
+  }
   const [program = '', sub = ''] = trimmed.split(/\s+/);
-  const base = path.basename(program).replace(/\.(exe|cmd|bat|ps1)$/i, '');
+  // A path-qualified program (`/tmp/evil/npm`) is not the `npm` on PATH, so it
+  // keeps its full path in the key.
+  const base = program.replace(/\.(exe|cmd|bat|ps1)$/i, '');
   const multi = new Set(['npm', 'pnpm', 'yarn', 'git', 'cargo', 'go', 'dotnet', 'poetry', 'uv', 'bun', 'make', 'docker']);
   return multi.has(base) && sub ? `${base} ${sub}` : base || trimmed;
 }

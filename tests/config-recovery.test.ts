@@ -224,6 +224,36 @@ describe('knowing what the user chose deliberately', () => {
     expect([...manager.explicitKeys('verify')]).toContain('enabled');
   });
 
+  // Saving used to write every schema default, so the next load read them all
+  // as deliberate choices and own-source verification could never turn on.
+  it('does not turn saved defaults into choices on the next load', async () => {
+    const first = new ConfigManager();
+    await first.load();
+    await first.update((draft) => {
+      draft.ui.theme = first.get().ui.theme;
+    });
+
+    const second = new ConfigManager();
+    await second.load();
+    expect(second.explicitKeys('verify').has('enabled')).toBe(false);
+    expect(second.explicitKeys('verify').has('rollbackOnFailure')).toBe(false);
+  });
+
+  it('keeps a deliberate choice across a save and reload', async () => {
+    const first = new ConfigManager();
+    await first.load();
+    await first.update((draft) => {
+      draft.verify.enabled = false;
+    });
+    first.markExplicit('verify.enabled');
+    await first.save();
+
+    const second = new ConfigManager();
+    await second.load();
+    expect([...second.explicitKeys('verify')]).toContain('enabled');
+    expect(second.get().verify.enabled).toBe(false);
+  });
+
   it('ignores malformed paths rather than throwing', async () => {
     const manager = new ConfigManager();
     await manager.load();

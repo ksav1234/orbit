@@ -16,14 +16,31 @@ const TOOL_CALL_OVERHEAD_TOKENS = 10;
 
 /** Vision models bill images by tile; this is a mid-range approximation. */
 const IMAGE_TOKENS_BASE = 85;
-const IMAGE_TOKENS_PER_KB = 0.35;
+const IMAGE_TOKENS_PER_KB = 1.5;
+/** Providers downscale large images, so cost levels off. */
+const IMAGE_TOKENS_MAX = 1_600;
 
 const CODE_HINT = /[{}();=><]|\bfunction\b|\bconst\b|\bimport\b|^\s{2,}/m;
+
+const NON_ASCII = /[^\x00-\x7f]/;
+/** Scripts that tokenizers split at roughly one token per character. */
+const DENSE_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+/** Other non-Latin letters (Devanagari, Cyrillic, Arabic…) and emoji run about two per token or worse. */
+const OTHER_NON_ASCII = /[^\x00-\x7f\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 
 export function estimateTokens(text: string): number {
   if (!text) return 0;
   const density = CODE_HINT.test(text) ? CHARS_PER_TOKEN_CODE : CHARS_PER_TOKEN_PROSE;
-  return Math.ceil(text.length / density);
+  // Fast path: chars/4 is a fair estimate for ASCII, but it undercounts CJK
+  // three- to six-fold, which let compaction trigger far too late.
+  if (!NON_ASCII.test(text)) return Math.ceil(text.length / density);
+
+  const dense = text.match(DENSE_SCRIPT)?.length ?? 0;
+  const other = text.match(OTHER_NON_ASCII) ?? [];
+  // Astral characters (most emoji) are two UTF-16 units but cost more tokens.
+  const otherUnits = other.reduce((sum, char) => sum + char.length, 0);
+  const asciiLength = Math.max(0, text.length - dense - otherUnits);
+  return Math.ceil(asciiLength / density + dense + other.length / 2 + (otherUnits - other.length));
 }
 
 export function estimateContentTokens(content: string | ContentPart[]): number {
@@ -34,7 +51,7 @@ export function estimateContentTokens(content: string | ContentPart[]): number {
       total += estimateTokens(part.text);
     } else {
       const kilobytes = (part.data.length * 0.75) / 1024;
-      total += Math.ceil(IMAGE_TOKENS_BASE + kilobytes * IMAGE_TOKENS_PER_KB);
+      total += Math.ceil(Math.min(IMAGE_TOKENS_MAX, IMAGE_TOKENS_BASE + kilobytes * IMAGE_TOKENS_PER_KB));
     }
   }
   return total;

@@ -1,6 +1,6 @@
 import React, { useMemo, useReducer, useRef } from 'react';
 import { Box, Text } from 'ink';
-import { useBufferedInput } from '../input-buffer.js';
+import { dropLastCodePoint, useBufferedInput } from '../input-buffer.js';
 import { useTheme } from '../context.js';
 import { truncateWidth } from '../../util/format.js';
 
@@ -114,7 +114,7 @@ export function SelectPrompt<T>({
     if (!filterable) return;
 
     if (key.backspace || key.delete) {
-      query.current = query.current.slice(0, -1);
+      query.current = dropLastCodePoint(query.current);
       index.current = 0;
       forceRender();
       return;
@@ -237,7 +237,7 @@ export function SecretPrompt({
       return;
     }
     if (key.backspace || key.delete) {
-      value.current = value.current.slice(0, -1);
+      value.current = dropLastCodePoint(value.current);
       forceRender();
       return;
     }

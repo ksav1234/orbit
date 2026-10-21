@@ -106,11 +106,16 @@ export class BackgroundRegistry {
 
     try {
       if (process.platform === 'win32' && child.pid !== undefined) {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on(
+          'error',
+          (error) => log.warn('taskkill failed', { id, error: String(error) }),
+        );
       } else {
         child.kill('SIGTERM');
+        // `record.status` flips to 'killed' immediately below, so ask the child
+        // itself whether it has actually exited.
         setTimeout(() => {
-          if (record.status === 'running') child.kill('SIGKILL');
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         }, 2000).unref();
       }
       record.status = 'killed';
@@ -171,10 +176,19 @@ export const runBackgroundTool: Tool = defineTool({
     if (blocked) return toolError(`Refused to run this command: ${blocked}.`);
 
     const cwd = args.cwd ? context.sandbox.resolve(args.cwd) : null;
+    // Start where execute_command's session has got to, so `cd web` followed
+    // by `npm run dev` runs in web/ in either tool.
+    const session = context.config.persistentShell ? context.shellSession : undefined;
     const record = context.background.start({
       command: args.command,
-      cwd: cwd?.absolute ?? context.cwd,
-      env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb' },
+      cwd: cwd?.absolute ?? session?.currentCwd() ?? context.cwd,
+      env: {
+        ...process.env,
+        ...(session?.currentEnv() ?? {}),
+        NO_COLOR: '1',
+        FORCE_COLOR: '0',
+        TERM: 'dumb',
+      },
     });
 
     // Give it a beat to fail fast on a bad command, so the model learns now.

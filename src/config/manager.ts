@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ensureOrbitHome, orbitPaths } from '../util/paths.js';
@@ -122,6 +123,11 @@ function salvageCollection(
   return undefined;
 }
 
+/** Settings whose default differs by context, so "never set" must survive a save. */
+const CHOICE_SENSITIVE_KEYS: Record<string, readonly string[]> = {
+  verify: ['enabled', 'rollbackOnFailure'],
+};
+
 /** Which keys each top-level section actually declared in the file. */
 function recordWrittenKeys(json: unknown): Record<string, Set<string>> {
   const written: Record<string, Set<string>> = {};
@@ -137,6 +143,8 @@ function recordWrittenKeys(json: unknown): Record<string, Set<string>> {
 export class ConfigManager {
   private config: OrbitConfig = defaultConfig();
   private credentials: CredentialStore = {};
+  /** The credential file exists but could not be read or parsed. */
+  private credentialsUnreadable = false;
   private loaded = false;
   private issues: ConfigIssue[] = [];
   /** Whether the damaged original has already been copied aside. */
@@ -205,6 +213,7 @@ export class ConfigManager {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
       log.warn('credential store unreadable; continuing without stored keys');
+      this.credentialsUnreadable = true;
       return {};
     }
   }
@@ -289,7 +298,28 @@ export class ConfigManager {
 
   async save(): Promise<void> {
     await ensureOrbitHome();
-    await writeFileAtomic(orbitPaths.config, JSON.stringify(this.config, null, 2) + '\n', 0o600);
+    await writeFileAtomic(orbitPaths.config, JSON.stringify(this.serializable(), null, 2) + '\n', 0o600);
+  }
+
+  /**
+   * The config as written to disk. Keys whose meaning depends on whether the
+   * user chose them are left out while they still hold their default and were
+   * never chosen; otherwise the next load would read every saved default as a
+   * deliberate choice.
+   */
+  private serializable(): OrbitConfig {
+    const out = structuredClone(this.config) as unknown as Record<string, Record<string, unknown>>;
+    const defaults = defaultConfig() as unknown as Record<string, Record<string, unknown>>;
+    for (const [section, keys] of Object.entries(CHOICE_SENSITIVE_KEYS)) {
+      const target = out[section];
+      if (!target) continue;
+      for (const key of keys) {
+        if (this.written[section]?.has(key)) continue;
+        if (target[key] === defaults[section]?.[key]) delete target[key];
+        else this.markExplicit(`${section}.${key}`);
+      }
+    }
+    return out as unknown as OrbitConfig;
   }
 
   // ── Providers ────────────────────────────────────────────────────────────
@@ -441,6 +471,23 @@ export class ConfigManager {
 
   private async persistCredentials(): Promise<void> {
     await fs.mkdir(orbitPaths.credentials, { recursive: true, mode: 0o700 });
+    if (this.credentialsUnreadable) {
+      // The in-memory store is empty only because the file could not be read;
+      // writing it would erase every key in there. Keep the original first.
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const target = `${orbitPaths.credentialsFile}.unreadable-${stamp}`;
+      try {
+        await fs.copyFile(orbitPaths.credentialsFile, target);
+        log.warn('kept a copy of the unreadable credential store', { target });
+      } catch (error) {
+        throw new OrbitError('The credential store could not be read, so it was not overwritten.', {
+          kind: 'config',
+          detail: String(error),
+          hints: [`Check the permissions of ${orbitPaths.credentialsFile}, or move it aside.`],
+        });
+      }
+      this.credentialsUnreadable = false;
+    }
     await writeFileAtomic(
       orbitPaths.credentialsFile,
       JSON.stringify(this.credentials, null, 2) + '\n',
@@ -469,9 +516,28 @@ export async function writeFileAtomic(
 ): Promise<void> {
   const dir = path.dirname(file);
   await fs.mkdir(dir, { recursive: true });
-  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.tmp`);
+  // pid alone is not unique: two overlapping saves in one process would share it.
+  const tmp = path.join(
+    dir,
+    `.${path.basename(file)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`,
+  );
   await fs.writeFile(tmp, contents, { mode });
-  await fs.rename(tmp, file);
+  // On Windows a rename onto a file another process has open (a second Orbit,
+  // an antivirus scan, an editor) fails transiently with EPERM/EBUSY/EACCES.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.rename(tmp, file);
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      const transient = process.platform === 'win32' && ['EPERM', 'EBUSY', 'EACCES'].includes(code);
+      if (!transient || attempt >= 5) {
+        await fs.rm(tmp, { force: true }).catch(() => {});
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20 * 2 ** attempt));
+    }
+  }
   try {
     await fs.chmod(file, mode);
   } catch {

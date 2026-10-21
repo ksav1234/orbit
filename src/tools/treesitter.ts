@@ -167,7 +167,7 @@ interface Runtime {
     init(options?: Record<string, unknown>): Promise<void>;
     new (): {
       setLanguage(language: unknown): void;
-      parse(source: string): { rootNode: TsNode } | null;
+      parse(source: string): { rootNode: TsNode; delete?(): void } | null;
       delete(): void;
     };
   };
@@ -372,9 +372,10 @@ export async function parseSymbols(
   if (!active) return null;
 
   const parser = new active.Parser();
+  let tree: ReturnType<typeof parser.parse> = null;
   try {
     parser.setLanguage(grammar.language);
-    const tree = parser.parse(text);
+    tree = parser.parse(text);
     if (!tree) return null;
 
     const lines = text.split('\n');
@@ -412,6 +413,8 @@ export async function parseSymbols(
     log.debug('parse failed', { file: relativePath, error: String(error) });
     return null;
   } finally {
+    // Trees live on the WASM heap; without this every parse leaks.
+    tree?.delete?.();
     parser.delete();
   }
 }
