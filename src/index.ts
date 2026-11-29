@@ -201,6 +201,7 @@ function showHelp(): void {
   print('  -p, --prompt <text>          Send an initial prompt on startup');
   print('  -d, --debug                  Write a debug log to ~/.orbit/logs');
   print('      --auto                   Start with auto-working agent mode on');
+  print('      --red                    Start in red-team mode (authorized security testing)');
   print('      --no-optimize            Disable adaptive token budgeting for this run');
   print('      --no-banner              Skip the startup banner');
   print('      --no-animation           Skip the animated intro');
@@ -733,6 +734,8 @@ interface StartOptions {
   debug: boolean;
   /** Start with auto-working mode on (`--auto`). */
   autoMode?: boolean;
+  /** Start in red-team mode: auto-approve the full envelope (`--red`). */
+  redMode?: boolean;
   /** Disable adaptive token budgeting for this run (`--no-optimize`). */
   optimize?: boolean;
   /** Palette override for this run. */
@@ -890,10 +893,15 @@ async function startInteractive(options: StartOptions): Promise<number> {
   const permissions = new PermissionManager({ policy: config.permissions() });
   const planner = new Planner();
   const background = new BackgroundRegistry();
-  const autoMode = new AutoMode({
-    ...config.get().autoMode,
-    enabled: options.autoMode ?? config.get().autoMode.enabled,
-  });
+  const redWanted = options.redMode ?? config.get().redMode.enabled;
+  const autoMode = new AutoMode(
+    {
+      ...config.get().autoMode,
+      enabled: (options.autoMode ?? config.get().autoMode.enabled) || redWanted,
+    },
+    config.get().redMode,
+  );
+  if (redWanted) autoMode.setRed(true);
   const usageTracker = new UsageTracker();
   await usageTracker.load();
 
@@ -1019,6 +1027,7 @@ async function startInteractive(options: StartOptions): Promise<number> {
     },
   });
   await agent.initialize();
+  if (autoMode.isRed) agent.setSecurityMode(true);
 
   // Collect detection with a short budget: a wrong window costs quality all
   // session, but a slow launch is felt immediately. Anything that arrives
@@ -1112,7 +1121,11 @@ async function startInteractive(options: StartOptions): Promise<number> {
     warnings.push('Web search is configured but has no Tavily key. Run: orbit web key');
   }
 
-  if (autoMode.enabled) {
+  if (autoMode.isRed) {
+    warnings.push(
+      'RED-TEAM MODE is ON (authorized testing only): every in-workspace action runs without asking. /red off turns it off.',
+    );
+  } else if (autoMode.enabled) {
     warnings.push(
       'Auto mode is ON: writes and shell commands run without asking. Ctrl+Shift+A (or Ctrl+G) turns it off.',
     );
@@ -1910,6 +1923,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     initialPrompt: typeof flags.prompt === 'string' ? flags.prompt : undefined,
     resumeId: resumeTarget,
     autoMode: flags.auto === true ? true : undefined,
+    redMode: flags.red === true ? true : undefined,
     optimize: flags.optimize === false ? false : undefined,
     themeName: typeof flags.theme === 'string' ? flags.theme : undefined,
     animate: flags.animation !== false,

@@ -54,7 +54,11 @@ export async function runHeadless(options: HeadlessOptions): Promise<HeadlessRes
     denied.push(`${request.category}: ${request.title}`);
     return 'deny';
   });
-  if (options.autoApprove) {
+  // Red-team mode started on the command line already set the envelope; keep
+  // its approver. --yes/--auto falls back to the plain auto envelope.
+  if (autoMode.isRed) {
+    permissions.setAutoApprover(autoMode.approver);
+  } else if (options.autoApprove) {
     autoMode.set(true);
     permissions.setAutoApprover(autoMode.approver);
   }
