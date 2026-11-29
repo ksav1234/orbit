@@ -36,6 +36,8 @@ export interface SlashContext {
   autoMode: AutoMode;
   /** Flip auto mode and report the new state through the UI. */
   toggleAuto(enabled?: boolean): void;
+  /** Flip red-team mode (authorized security testing) and report it. */
+  toggleRed(enabled?: boolean): void;
   /** MCP servers connected for this session. */
   mcpClients: McpClient[];
   /** Background processes started by tools. */
@@ -425,6 +427,42 @@ export const SLASH_COMMANDS: SlashCommand[] = [
       }
 
       context.notice('Usage: /auto [on|off|status]', 'warning');
+    },
+  },
+  {
+    name: 'red',
+    description: 'Red-team mode: auto-approve the full envelope for authorized security testing',
+    usage: '[on|off|status]',
+    run(args, context) {
+      const argument = args.trim().toLowerCase();
+
+      if (argument === 'on' || argument === '') {
+        context.toggleRed(true);
+        return;
+      }
+      if (argument === 'off') {
+        context.toggleRed(false);
+        return;
+      }
+      if (argument === 'status') {
+        const status = context.autoMode.status();
+        const on = status.enabled && status.profile === 'red';
+        context.print(
+          [
+            `**Red-team mode** — ${on ? 'ON (authorized security testing)' : 'off'}`,
+            '```',
+            `  Auto-approves     ${status.approves.join(', ')}`,
+            `  Always asks       ${status.requiresApproval.join(', ') || '(nothing)'}`,
+            `  Self-continues    ${status.continuations}/${status.maxContinuations} used this turn`,
+            '```',
+            '_It widens approval only. The workspace boundary and the shell block list still apply,_',
+            '_and findings must be evidence-backed — never invented. Use only on engagements you are authorized for._',
+          ].join('\n'),
+        );
+        return;
+      }
+
+      context.notice('Usage: /red [on|off|status]', 'warning');
     },
   },
   {

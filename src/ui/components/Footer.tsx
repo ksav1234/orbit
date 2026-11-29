@@ -19,6 +19,8 @@ export interface FooterProps {
   branch?: string;
   /** Auto-working mode indicator. */
   autoMode?: boolean;
+  /** Red-team mode indicator (authorized security testing). */
+  redMode?: boolean;
   /** Latest optimizer reading, shown when the window is under strain. */
   pressure?: string;
 }
@@ -36,6 +38,7 @@ export function Footer({
   hint,
   branch,
   autoMode = false,
+  redMode = false,
   pressure,
 }: FooterProps): React.ReactElement {
   const theme = useTheme();
@@ -60,7 +63,8 @@ export function Footer({
         ? [model, provider, shortenPath(workspace, 22)]
         : [model, provider, shortenPath(workspace, 34), ...(branch ? [branch] : []), session];
 
-  const autoBadge = autoMode ? `AUTO${separator}` : '';
+  const badgeText = redMode ? 'RED TEAM' : autoMode ? 'AUTO' : '';
+  const autoBadge = badgeText ? `${badgeText}${separator}` : '';
   const leftBudget = Math.max(
     8,
     width - contextLabel.length - separator.length - autoBadge.length - 2,
@@ -73,13 +77,13 @@ export function Footer({
         {hint ? (
           <Text color={theme.colors.muted}>
             {' '}
-            {autoMode && <Text color={theme.colors.success} bold>{`AUTO${separator}`}</Text>}
+            {badgeText && <Text color={redMode ? theme.colors.danger : theme.colors.success} bold>{`${badgeText}${separator}`}</Text>}
             {truncateWidth(hint, width - 2 - autoBadge.length)}
           </Text>
         ) : (
           <Text color={theme.colors.muted}>
             {' '}
-            {autoMode && <Text color={theme.colors.success} bold>{`AUTO${separator}`}</Text>}
+            {badgeText && <Text color={redMode ? theme.colors.danger : theme.colors.success} bold>{`${badgeText}${separator}`}</Text>}
             {truncateWidth(left.join(separator), leftBudget)}
             {separator}
             <Text color={pressureColor}>{contextLabel}</Text>

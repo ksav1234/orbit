@@ -191,6 +191,7 @@ export function App(props: AppProps): React.ReactElement {
   const [modelLabel, setModelLabel] = useState(agent.model);
   const [providerLabel, setProviderLabel] = useState(agent.sessionRecord.provider.label);
   const [autoEnabled, setAutoEnabled] = useState(autoMode.enabled);
+  const [redEnabled, setRedEnabled] = useState(autoMode.isRed);
   const [pressure, setPressure] = useState<string | undefined>(undefined);
   const [themeName, setThemeName] = useState(theme.name);
   /** A picker or key prompt currently owning the keyboard. */
@@ -449,9 +450,11 @@ export function App(props: AppProps): React.ReactElement {
       setAutoEnabled(enabled);
       permissions.setAutoApprover(enabled ? autoMode.approver : null);
     });
+    const unsubscribeProfile = autoMode.onProfileChange(() => setRedEnabled(autoMode.isRed));
     permissions.setAutoApprover(autoMode.enabled ? autoMode.approver : null);
     return () => {
       unsubscribe();
+      unsubscribeProfile();
       permissions.setAutoApprover(null);
     };
   }, [autoMode, permissions]);
@@ -637,6 +640,27 @@ export function App(props: AppProps): React.ReactElement {
     [autoMode, notice],
   );
 
+  const toggleRed = useCallback(
+    (enabled?: boolean) => {
+      const turnOn = enabled === undefined ? !autoMode.isRed : enabled;
+      autoMode.setRed(turnOn);
+      setRedEnabled(autoMode.isRed);
+      setAutoEnabled(autoMode.enabled);
+      permissions.setAutoApprover(autoMode.enabled ? autoMode.approver : null);
+      agent.setSecurityMode(turnOn);
+      if (turnOn) {
+        const status = autoMode.status();
+        notice(
+          `RED-TEAM MODE ON (authorized testing only) — auto-approves ${status.approves.join(', ')}. Workspace boundary still holds. /red off to stop.`,
+          'danger',
+        );
+      } else {
+        notice('Red-team mode OFF — back to normal approvals.');
+      }
+    },
+    [agent, autoMode, permissions, notice],
+  );
+
   useEffect(() => {
     runPromptRef.current = runPrompt;
   }, [runPrompt]);
@@ -692,6 +716,7 @@ export function App(props: AppProps): React.ReactElement {
       sandbox,
       autoMode,
       toggleAuto,
+      toggleRed,
       pickModel: async () => {
         const provider = config.activeProvider();
         if (!provider) {
@@ -914,6 +939,7 @@ export function App(props: AppProps): React.ReactElement {
       sandbox,
       autoMode,
       toggleAuto,
+      toggleRed,
       askSelect,
       askSecret,
       append,
@@ -1103,6 +1129,7 @@ export function App(props: AppProps): React.ReactElement {
                 warnings: props.warnings,
                 version: props.version,
                 autoMode: autoEnabled,
+                redMode: redEnabled,
                 usageSummary,
                 modelInfo: {
                   model: modelLabel,
@@ -1213,6 +1240,7 @@ export function App(props: AppProps): React.ReactElement {
           branch={branch}
           hint={footerHint}
           autoMode={autoEnabled}
+          redMode={redEnabled}
           pressure={pressure}
         />
       </Box>

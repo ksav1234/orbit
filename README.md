@@ -270,6 +270,42 @@ Auto mode widens *approval*. It never widens the workspace boundary, never
 enables network access, and never bypasses the command block list. Tune the
 envelope in `orbit config → Auto-working mode`.
 
+## Red-team mode
+
+For **authorized** security research and penetration testing, `/red` (or
+`orbit --red`) turns on an unattended envelope built for an engagement. It's
+auto mode widened all the way: read, search, **write, shell, network and
+deletes** all run without asking, so recon → enumeration → exploitation →
+reporting runs end to end. A persistent `RED TEAM` banner shows while it's on.
+
+It also adds a system-prompt section that frames the work as an authorized
+engagement and names the domains to cover — recon and OSINT, web and API
+(the OWASP classes), network and infrastructure, exploit development, Active
+Directory and cloud IAM, cloud and containers, mobile and wireless,
+post-exploitation, and defensive analysis — so the agent works methodically
+instead of hedging around dual-use steps.
+
+```
+› /red
+
+RED-TEAM MODE ON (authorized testing only) — auto-approves read, search,
+write, shell, delete, secrets, network. Workspace boundary still holds.
+/red off to stop.
+```
+
+Two things stay on, deliberately, because they're what make full auto-approval
+safe to run unattended **on your own machine**:
+
+- **The workspace boundary.** Tools still can't touch anything outside the
+  folder you opened Orbit in. Run it from an engagement folder, not your home
+  directory, so "approve everything" means "everything *in this engagement*".
+- **Truthful reporting.** Findings must be backed by evidence Orbit actually
+  obtained — never invented.
+
+Use it only on systems you're authorized to test. Turn the whole thing on by
+default, or narrow the envelope (for example keep deletes manual), under
+`redMode` in your config. Off unless you turn it on.
+
 ## Token usage and auto-optimization
 
 Orbit measures what each request actually consumes and produces, then sizes the

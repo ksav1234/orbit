@@ -48,7 +48,7 @@ import { LessonStore, looksLikeStandingCorrection } from './lessons.js';
 import { ProjectFacts, classifyCommand, unavailableReason, type CommandRole } from './facts.js';
 import { SessionMemory } from './memory.js';
 import { OrbitError } from '../util/errors.js';
-import { buildSystemPrompt, PROJECT_INSTRUCTION_FILES } from './prompts.js';
+import { buildSystemPrompt, PROJECT_INSTRUCTION_FILES, RED_TEAM_SECTION } from './prompts.js';
 
 const log = createLogger('agent');
 
@@ -207,6 +207,8 @@ export class Agent {
   readonly memory: SessionMemory;
   /** The request being worked on, for choosing which lessons to show. */
   private currentRequest = '';
+  /** Red-team / security-research mode: adds the engagement section to the prompt. */
+  private securityMode = false;
 
   /** Set when verification gave up and the turn should be undone. */
   private rollbackRequested = false;
@@ -699,8 +701,27 @@ export class Agent {
         lessons: this.lessons?.render(this.options.config.agent.lessonTokens, this.currentRequest),
         pinned: this.memory.pins.render(),
         facts: this.renderFacts(),
+        security: this.securityMode ? RED_TEAM_SECTION : undefined,
       }),
     );
+  }
+
+  /** Whether the red-team operating section is in the system prompt. */
+  get securityModeOn(): boolean {
+    return this.securityMode;
+  }
+
+  /**
+   * Turn the red-team section on or off. It lives in the system prompt, so it
+   * survives compaction, and an engagement note is pinned once so the scope
+   * the operator stated is not summarised away.
+   */
+  setSecurityMode(on: boolean, engagementNote?: string): void {
+    this.securityMode = on;
+    if (on && engagementNote?.trim()) {
+      this.memory.pins.add(`Authorized engagement: ${engagementNote.trim()}`, 'user');
+    }
+    this.refreshSystemPrompt();
   }
 
   /** Re-read workspace and git state, e.g. after the agent changed files. */

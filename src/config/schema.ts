@@ -302,10 +302,31 @@ export const AutoModeConfigSchema = z.object({
   approveDeletes: z.boolean().default(false),
   /** Auto-approve sharing files that match a secret pattern. Off, deliberately. */
   approveSensitive: z.boolean().default(false),
+  /** Auto-approve outbound network tool calls (web fetch). Off, deliberately. */
+  approveNetwork: z.boolean().default(false),
   /** How many times Orbit may continue on its own before handing back. */
-  maxContinuations: z.number().int().min(0).max(25).default(4),
+  maxContinuations: z.number().int().min(0).max(100).default(4),
 });
 export type AutoModeConfig = z.infer<typeof AutoModeConfigSchema>;
+
+/**
+ * Red-team mode: an unattended approval envelope for authorized security
+ * research. Same shape as auto mode, but every in-workspace operation is
+ * approved by default so recon → enumeration → exploitation → reporting runs
+ * without stopping. It widens *approval* only: the workspace boundary and the
+ * shell block list still hold, which is what keeps unattended running safe on
+ * the operator's own machine. Off unless explicitly turned on.
+ */
+export const RedModeConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  approveWrites: z.boolean().default(true),
+  approveShell: z.boolean().default(true),
+  approveDeletes: z.boolean().default(true),
+  approveSensitive: z.boolean().default(true),
+  approveNetwork: z.boolean().default(true),
+  maxContinuations: z.number().int().min(0).max(1000).default(100),
+});
+export type RedModeConfig = z.infer<typeof RedModeConfigSchema>;
 
 /**
  * Lifecycle hooks: shell commands Orbit runs when something happens.
@@ -418,6 +439,7 @@ export const ConfigSchema = z.object({
   agent: AgentConfigSchema.default({}),
   optimizer: OptimizerConfigSchema.default({}),
   autoMode: AutoModeConfigSchema.default({}),
+  redMode: RedModeConfigSchema.default({}),
   checkpoints: CheckpointsConfigSchema.default({}),
   web: WebConfigSchema.default({}),
   mcp: McpConfigSchema.default({}),

@@ -37,6 +37,8 @@ export interface BannerProps extends HeaderInfo {
   modelInfo?: BannerModelInfo;
   version?: string;
   autoMode?: boolean;
+  /** Red-team mode active (authorized security testing). */
+  redMode?: boolean;
   /** Overridable so the banner is deterministic under test. */
   userName?: string;
   now?: Date;
@@ -61,6 +63,7 @@ export function Banner({
   modelInfo,
   version,
   autoMode = false,
+  redMode = false,
   userName,
   now,
   usageSummary,
@@ -88,7 +91,8 @@ export function Banner({
   ];
   if (workspaceSummary) rows.push(['Detected', workspaceSummary]);
   if (usageSummary) rows.push(['Tokens', usageSummary]);
-  rows.push(['Auto mode', autoMode ? 'on' : 'off', autoMode ? undefined : 'ctrl+shift+a to toggle']);
+  if (redMode) rows.push(['RED TEAM', 'ON — authorized testing only', 'full auto-approve · /red off']);
+  else rows.push(['Auto mode', autoMode ? 'on' : 'off', autoMode ? undefined : 'ctrl+shift+a to toggle']);
 
   return (
     <Box flexDirection="column" marginBottom={1}>
@@ -192,6 +196,7 @@ export interface HeaderBarProps extends HeaderInfo {
   columns: number;
   layout: LayoutSize;
   autoMode?: boolean;
+  redMode?: boolean;
 }
 
 /** Slim boxed bar used when the banner is disabled or after a screen clear. */
@@ -202,6 +207,7 @@ export function HeaderBar({
   provider,
   workspace,
   autoMode = false,
+  redMode = false,
 }: HeaderBarProps): React.ReactElement {
   const theme = useTheme();
   const width = Math.min(columns - 1, 100);
@@ -211,7 +217,7 @@ export function HeaderBar({
     layout === 'narrow'
       ? [model, shortenPath(workspace, inner - 2)]
       : [
-          `${model} ${theme.symbols.dot} ${provider} ${theme.symbols.dot} ${shortenPath(workspace, 34)}${autoMode ? ` ${theme.symbols.dot} AUTO` : ''}`,
+          `${model} ${theme.symbols.dot} ${provider} ${theme.symbols.dot} ${shortenPath(workspace, 34)}${redMode ? ` ${theme.symbols.dot} RED TEAM` : autoMode ? ` ${theme.symbols.dot} AUTO` : ''}`,
         ];
 
   const title = ' Orbit ';

@@ -109,6 +109,13 @@ export class OpenAICompatibleProvider implements AIProvider {
   private readonly visionOverride: boolean | undefined;
   private readonly windowOverride: number | undefined;
   private readonly authHeader: string;
+  /**
+   * Temperatures a model turned down, learned from its error: the value it
+   * insists on, or null for "send none". Some models (Kimi K3, OpenAI's
+   * reasoning models) accept only a fixed temperature and reject everything
+   * else with a 400, which would otherwise fail every request.
+   */
+  private readonly temperatureFor = new Map<string, number | null>();
   private readonly authScheme: string;
 
   constructor(options: OpenAICompatibleOptions) {
@@ -252,7 +259,10 @@ export class OpenAICompatibleProvider implements AIProvider {
       }),
       stream,
     };
-    if (request.temperature !== undefined) body.temperature = request.temperature;
+    if (request.temperature !== undefined) {
+      const learned = this.temperatureFor.get(request.model);
+      if (learned !== null) body.temperature = learned ?? request.temperature;
+    }
     if (request.maxTokens !== undefined) body.max_tokens = request.maxTokens;
     if (stream) body.stream_options = { include_usage: true };
     if (request.tools?.length && this.supportsTools(request.model)) {
@@ -269,15 +279,38 @@ export class OpenAICompatibleProvider implements AIProvider {
     return body;
   }
 
+  /**
+   * POST a chat completion. A rejected temperature is retried once with the
+   * value the model allows (or none), and remembered for that model, so the
+   * user's setting works everywhere it can and is quietly adjusted where the
+   * model has no choice.
+   */
+  private async postCompletion(request: ChatRequest, stream: boolean): Promise<Response> {
+    for (let attempt = 0; ; attempt++) {
+      const body = this.buildBody(request, stream);
+      const response = await rawRequest({
+        url: `${this.baseURL}/chat/completions`,
+        headers: stream ? { accept: 'text/event-stream', ...this.headers() } : this.headers(),
+        body,
+        signal: request.signal,
+        providerName: this.name,
+      });
+      if (response.ok) return response;
+      const error = await httpErrorFor(response, this.name);
+      if (attempt === 0 && 'temperature' in body && response.status >= 400 && response.status < 500) {
+        const allowed = allowedTemperature(error.detail ?? '', Number(body.temperature));
+        if (allowed !== undefined) {
+          log.info('model rejected the temperature; adjusting', { model: request.model, allowed });
+          this.temperatureFor.set(request.model, allowed);
+          continue;
+        }
+      }
+      throw error;
+    }
+  }
+
   async chat(request: ChatRequest): Promise<ChatResponse> {
-    const response = await rawRequest({
-      url: `${this.baseURL}/chat/completions`,
-      headers: this.headers(),
-      body: this.buildBody(request, false),
-      signal: request.signal,
-      providerName: this.name,
-    });
-    if (!response.ok) throw await httpErrorFor(response, this.name);
+    const response = await this.postCompletion(request, false);
 
     const payload = (await response.json()) as OpenAIChunk;
     const choice = payload.choices?.[0];
@@ -297,14 +330,7 @@ export class OpenAICompatibleProvider implements AIProvider {
   }
 
   async *stream(request: ChatRequest): AsyncIterable<StreamEvent> {
-    const response = await rawRequest({
-      url: `${this.baseURL}/chat/completions`,
-      headers: { accept: 'text/event-stream', ...this.headers() },
-      body: this.buildBody(request, true),
-      signal: request.signal,
-      providerName: this.name,
-    });
-    if (!response.ok) throw await httpErrorFor(response, this.name);
+    const response = await this.postCompletion(request, true);
 
     const accumulator = new ToolCallAccumulator();
     let text = '';
@@ -411,6 +437,31 @@ export class OpenAICompatibleProvider implements AIProvider {
     };
     yield { type: 'done', finishReason, response: response_ };
   }
+}
+
+/**
+ * Read a "bad temperature" error. Returns the value to use instead, null to
+ * send no temperature at all, or undefined when the error is about something
+ * else (and must not be retried).
+ */
+export function allowedTemperature(detail: string, sent: number): number | null | undefined {
+  if (!/temperature/i.test(detail)) return undefined;
+  // "invalid temperature: only 1 is allowed for this model"
+  const only = /only\s+(-?\d+(?:\.\d+)?)\s+is\s+(?:allowed|supported)/i.exec(detail);
+  if (only) return Number(only[1]);
+  // "temperature must be 1" / "should be 0.6"
+  const must = /temperature[^.]*?\b(?:must|should)\s+be\s+(-?\d+(?:\.\d+)?)\b(?!\s*(?:and|-|to|,))/i.exec(detail);
+  if (must) return Number(must[1]);
+  // "temperature must be between 0 and 1" / "in range [0, 1]"
+  const range = /(-?\d+(?:\.\d+)?)\s*(?:and|-|to|,)\s*(-?\d+(?:\.\d+)?)/.exec(detail);
+  if (range && Number.isFinite(sent)) {
+    const low = Math.min(Number(range[1]), Number(range[2]));
+    const high = Math.max(Number(range[1]), Number(range[2]));
+    const clamped = Math.min(high, Math.max(low, sent));
+    if (clamped !== sent) return clamped;
+  }
+  // "temperature is not supported with this model": leave it out.
+  return null;
 }
 
 /** Streamed tool calls arrive as fragments keyed by index; reassemble them. */
