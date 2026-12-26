@@ -60,6 +60,7 @@ interface HarnessOptions {
   turns: ScriptedTurn[];
   policy?: Record<string, string>;
   subagents?: boolean;
+  maxIterations?: number;
 }
 
 async function makeHarness(options: HarnessOptions) {
@@ -67,7 +68,7 @@ async function makeHarness(options: HarnessOptions) {
 
   const config = ConfigSchema.parse({
     permissions: { write: 'ask', shell: 'ask', ...options.policy },
-    agent: { maxIterations: 8 },
+    agent: { maxIterations: options.maxIterations ?? 8 },
     optimizer: { enabled: false },
     checkpoints: { enabled: false },
     subagents: { enabled: options.subagents ?? false, maxDepth: 1, maxIterations: 5 },
@@ -281,6 +282,19 @@ describe('headless mode', () => {
     expect(lines.at(-1)).toMatchObject({ type: 'result', ok: true });
   });
 });
+
+for (const format of ['json', 'stream-json'] as const) {
+  it('keeps the exit code and ' + format + ' consistent on exhaustion', async () => {
+    const harness = await makeHarness({ maxIterations: 1, turns: [{ toolCalls: [{ name: 'list_files', arguments: {} }] }] });
+    const output = captureOutput();
+    try {
+      const result = await runHeadless({ ...harness, prompt: 'list', output: format, verbose: false, autoApprove: false });
+      expect(result.exitCode).toBe(2);
+      const value = format === 'json' ? output.stdout() : output.stdout().trim().split('\n').at(-1)!;
+      expect(JSON.parse(value)).toMatchObject({ ok: false, reason: 'max-iterations' });
+    } finally { output.restore(); }
+  });
+}
 
 describe('sub-agent delegation', () => {
   it('runs a real sub-agent and returns only its report', async () => {

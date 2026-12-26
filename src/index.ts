@@ -12,6 +12,10 @@ import { runConfigScreen, runProviderWizard } from './cli/setup.js';
 import { confirm, isInteractive, print, printError, table, ui } from './cli/prompt.js';
 import { loadConfig, type ConfigManager } from './config/manager.js';
 import { HOOK_EVENTS, PROVIDER_PRESETS, presetById, type PricingEntry } from './config/schema.js';
+import { dictate } from './cli/dictate.js';
+import { evaluate } from './cli/evaluate.js';
+import { browserCheck } from './cli/browser.js';
+import { launch, login } from './cli/login.js';
 import { createProvider, isLocalEndpoint } from './providers/factory.js';
 import type { AIProvider } from './providers/provider.js';
 import { PermissionManager } from './permissions/manager.js';
@@ -19,7 +23,7 @@ import { Sandbox } from './permissions/sandbox.js';
 import { buildToolRegistry } from './tools/index.js';
 import { detectWorkspace } from './tools/project.js';
 import { readGitState, summarizeGitState } from './tools/git.js';
-import { isCommandAvailable } from './util/process.js';
+import { runCommand, isCommandAvailable } from './util/process.js';
 import { Agent } from './agent/agent.js';
 import { Planner, createPlanTool } from './agent/planner.js';
 import { AutoMode } from './agent/autopilot.js';
@@ -59,7 +63,7 @@ import { ensureOrbitHome, isMainModule, orbitPaths, tildify } from './util/paths
 import { maskKey } from './util/redact.js';
 import { formatRelativeTime, pluralize } from './util/format.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const log = createLogger('cli');
 
 // ── argument parsing ───────────────────────────────────────────────────────
@@ -81,6 +85,7 @@ const FLAG_ALIASES: Record<string, string> = {
 const VALUE_FLAGS = new Set(['model', 'provider', 'prompt', 'output', 'theme']);
 
 const COMMANDS = new Set([
+  'login', 'claude', 'browser', 'eval', 'report',
   'config',
   'hooks',
   'pricing',
@@ -180,6 +185,12 @@ function showHelp(): void {
   print();
   print(ui.title('Usage'));
   print('  orbit [path]                 Start Orbit in a workspace (defaults to the current directory)');
+  print('  orbit eval [provider] [runs] Paid live task evaluations (5 tasks per run)');
+  print('  orbit report                 Local session outcomes and token usage');
+  print('  orbit browser <local URL> [selector] [text]   Check desktop and mobile layouts');
+  print('  orbit login codex [--device] Sign in with ChatGPT via Codex CLI');
+  print('  orbit login claude           Sign in to the official Claude Code CLI');
+  print('  orbit claude                 Open Claude Code in this directory');
   print('  orbit config                 Interactive configuration');
   print('  orbit provider <cmd>         list | add | key [id] | use <id> | remove <id>');
   print('  orbit model [<cmd>]          list | use <model>');
@@ -187,6 +198,7 @@ function showHelp(): void {
   print('  orbit resume [<id>]          Resume the latest or a specific session');
   print('  orbit clear                  Delete stored sessions');
   print('  orbit web [key|on|off]       Web search access (Tavily)');
+  print('  orbit mcp add-http <id> <url>   Connect a Streamable HTTP tool server');
   print('  orbit mcp <cmd>              list | add <id> <cmd> | remove <id> | test [id]');
   print('  orbit hooks [test <n>]       Lifecycle hooks: list them, or try one out');
   print('  orbit pricing <cmd>          list | import | set <key> <in> <out> | clear');
@@ -196,6 +208,9 @@ function showHelp(): void {
   print('  orbit model context [<n>]    Show, resize (up/down/+50k), or re-detect the window');
   print();
   print(ui.title('Options'));
+  print('      --dictate                Dictate and confirm a prompt on Windows');
+  print('      --worktree               Start in a new detached Git worktree at HEAD');
+  print('      --require-checks         Require available, passing project checks');
   print('  -m, --model <model>          Use a specific model for this run');
   print('      --provider <id>          Use a specific configured provider');
   print('  -p, --prompt <text>          Send an initial prompt on startup');
@@ -242,7 +257,7 @@ async function providerCommand(config: ConfigManager, args: string[]): Promise<n
       for (const provider of providers) {
         const marker = provider.id === activeId ? ui.accent('●') : ' ';
         const source = config.apiKeySource(provider.id);
-        const key =
+        const key = provider.kind === 'codex-cli' ? ui.dim('Codex CLI login') :
           source === 'env'
             ? ui.dim(`env:${provider.apiKeyEnv}`)
             : source === 'store'
@@ -303,6 +318,10 @@ async function providerCommand(config: ConfigManager, args: string[]): Promise<n
       if (!provider) {
         printError(ui.error(`No provider with id "${id}".`));
         printError(ui.dim('  See: orbit provider list'));
+        return 1;
+      }
+      if (provider.kind === 'codex-cli') {
+        printError(ui.warn('Use orbit login codex to reconnect.'));
         return 1;
       }
       if (!isInteractive()) {
@@ -606,6 +625,7 @@ async function mcpCommand(config: ConfigManager, args: string[]): Promise<number
   const servers = config.get().mcp.servers;
 
   switch (action) {
+    case 'add-http':
     case 'add': {
       if (!id || rest.length === 0) {
         printError(ui.error('Usage: orbit mcp add <id> <command> [args...]'));
@@ -618,7 +638,7 @@ async function mcpCommand(config: ConfigManager, args: string[]): Promise<number
           args: rest.slice(1),
           env: {},
           enabled: true,
-          transport: 'stdio',
+          transport: action === 'add-http' ? 'http' : 'stdio',
           timeoutMs: 30_000,
         };
       });
@@ -726,6 +746,7 @@ interface StartOptions {
   config: ConfigManager;
   sessions: SessionManager;
   workspaceRoot: string;
+  requireChecks?: boolean;
   modelOverride?: string;
   providerOverride?: string;
   resumeId?: string | true;
@@ -913,6 +934,11 @@ async function startInteractive(options: StartOptions): Promise<number> {
   // by a later config.update().
   const runtimeConfig = structuredClone(config.get());
   if (options.optimize === false) runtimeConfig.optimizer.enabled = false;
+  if (options.requireChecks) {
+    runtimeConfig.verify.enabled = true;
+    runtimeConfig.verify.required = true;
+  }
+  if (options.providerOverride || options.modelOverride) delete runtimeConfig.agent.routes;
 
   // Web tools are registered only when a key exists, so the model is never
   // offered a capability that will fail on first use.
@@ -955,6 +981,10 @@ async function startInteractive(options: StartOptions): Promise<number> {
       typeof options.resumeId === 'string'
         ? await sessions.load(options.resumeId)
         : await sessions.latest(sandbox.root);
+    if (record && path.relative(sandbox.root, record.workspace)) {
+      printError(ui.error('This session belongs to another workspace. Run Orbit there to resume it.'));
+      return 1;
+    }
     if (record) {
       session = record;
     } else {
@@ -1010,7 +1040,7 @@ async function startInteractive(options: StartOptions): Promise<number> {
     providerFor: (id) => {
       const target = config.getProvider(id);
       if (!target?.model) return undefined;
-      if (!config.hasApiKey(id) && !isLocalEndpoint(target.baseURL)) return undefined;
+      if (target.kind !== 'codex-cli' && !config.hasApiKey(id) && !isLocalEndpoint(target.baseURL)) return undefined;
       try {
         return {
           provider: createProvider({
@@ -1091,7 +1121,7 @@ async function startInteractive(options: StartOptions): Promise<number> {
   const failover = config.get().failover;
   if (failover.providers.length > 0) {
     const usable = failover.providers.filter(
-      (id) => config.getProvider(id) && (config.hasApiKey(id) || isLocalEndpoint(config.getProvider(id)!.baseURL)),
+      (id) => config.getProvider(id) && (config.getProvider(id)?.kind === 'codex-cli' || config.hasApiKey(id) || isLocalEndpoint(config.getProvider(id)!.baseURL)),
     );
     if (usable.length === 0) {
       warnings.push(
@@ -1530,7 +1560,7 @@ async function failoverCommand(config: ConfigManager, args: string[]): Promise<n
     const provider = config.getProvider(id);
     if (!provider) return `${id}  ${ui.dim('(not configured)')}`;
     const local = isLocalEndpoint(provider.baseURL);
-    const ready = config.hasApiKey(id) || local;
+    const ready = provider.kind === 'codex-cli' || config.hasApiKey(id) || local;
     return `${id}  ${ui.dim(`${provider.model ?? 'no model'} · ${ready ? 'ready' : 'no key'}`)}`;
   };
 
@@ -1580,7 +1610,7 @@ async function failoverCommand(config: ConfigManager, args: string[]): Promise<n
       draft.failover.providers.push(target);
     });
     print(ui.ok(`Failover chain: ${config.get().failover.providers.join(' → ')}`));
-    if (!config.hasApiKey(target) && !isLocalEndpoint(config.getProvider(target)!.baseURL)) {
+    if (config.getProvider(target)?.kind !== 'codex-cli' && !config.hasApiKey(target) && !isLocalEndpoint(config.getProvider(target)!.baseURL)) {
       print(ui.warn(`  "${target}" has no key yet, so it would fail too. Run: orbit provider key ${target}`));
     }
     return 0;
@@ -1815,6 +1845,34 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   const sessions = new SessionManager();
 
   switch (command) {
+    case 'eval':
+      return evaluate(config, positional[0], Number(positional[1] ?? 1));
+    case 'report': {
+      const records = await sessions.list({ limit: 50 });
+      print('MODEL                 LAST TURN             CHECKS         TOKENS    TOOLS  SESSION');
+      for (const summary of records) {
+        const record = await sessions.load(summary.id);
+        if (!record) continue;
+        const progress = record.progress;
+        print([record.provider.model.slice(0, 21).padEnd(21), (progress?.reason ?? '-').padEnd(21),
+          (progress?.verification ?? '-').padEnd(14), String(record.usage.totalTokens).padEnd(9),
+          String(record.toolHistory.length).padEnd(6), record.id].join(' '));
+      }
+      return 0;
+    }
+    case 'browser':
+      return browserCheck(positional);
+    case 'claude':
+      return launch('claude', []);
+    case 'login': {
+      const client = positional[0];
+      if (client !== 'claude' && client !== 'codex') {
+        printError(ui.error('Usage: orbit login codex [--device] | orbit login claude'));
+        return 1;
+      }
+      await login(config, client, flags.device === true);
+      return 0;
+    }
     case 'help':
       showHelp();
       return 0;
@@ -1878,6 +1936,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   // Headless without -p takes its prompt from the positionals, so none of them
   // is the workspace: `orbit --print "summarise the failures"` runs in cwd.
   const positionalIsPrompt = headless && typeof flags.prompt !== 'string';
+  if (flags.dictate) {
+    if (!isInteractive() || headless || flags.prompt) {
+      printError('Use --dictate in an interactive terminal without --print or -p.');
+      return 1;
+    }
+    const text = await dictate();
+    if (!text) return 0;
+    flags.prompt = text;
+  }
 
   // Validate the workspace before setup, so a mistyped path is reported as one.
   let workspaceRoot: string;
@@ -1896,6 +1963,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 1;
     }
     const added = await runProviderWizard(config, { firstRun: true });
+    if (added === 'handoff') return launch('claude', []);
     if (!added) {
       printError(ui.warn('Setup cancelled.'));
       return 1;
@@ -1914,7 +1982,17 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return 1;
   }
 
+  if (flags.worktree) {
+    if (resumeTarget) throw new OrbitError('Resume in the existing worktree, or start a new one without --resume.', { kind: 'config' });
+    const target = path.join(orbitPaths.root, 'worktrees', crypto.randomUUID());
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    const added = await runCommand({ command: 'git', args: ['worktree', 'add', '--detach', target, 'HEAD'], cwd: workspaceRoot });
+    if (added.code !== 0) throw new OrbitError('Could not create a Git worktree.', { detail: added.stderr });
+    workspaceRoot = await fs.realpath(target);
+    printError('New worktree at ' + workspaceRoot + '. Review and commit changes there before removing it.');
+  }
   return startInteractive({
+    requireChecks: flags['require-checks'] === true,
     config,
     sessions,
     workspaceRoot,

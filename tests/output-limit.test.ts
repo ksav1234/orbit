@@ -303,7 +303,7 @@ describe('a request starved by its own output budget', () => {
 
     const result = await agent.send('do the thing');
 
-    expect(result.reason).toBe('complete');
+    expect(result.reason).toBe('truncated');
     // One initial attempt plus two retries, then it stops and says so.
     expect(server.budgets.length).toBe(3);
     expect(

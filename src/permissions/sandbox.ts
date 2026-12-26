@@ -8,6 +8,7 @@ import { tildify } from '../util/paths.js';
 /** Directories that are never walked unless the user names them explicitly. */
 export const DEFAULT_IGNORE_DIRS = [
   '.git',
+  '.orbit-local',
   'node_modules',
   'dist',
   'build',

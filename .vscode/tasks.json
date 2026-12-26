@@ -1,0 +1,23 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Orbit: ask about the active file",
+      "type": "process",
+      "command": "node",
+      "args": ["${workspaceFolder}/dist/index.js", "-p", "${input:orbitPrompt} File: ${relativeFile}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "focus": true, "panel": "dedicated" }
+    },
+    {
+      "label": "Orbit: resume",
+      "type": "process",
+      "command": "node",
+      "args": ["${workspaceFolder}/dist/index.js", "resume"],
+      "problemMatcher": [],
+      "presentation": { "focus": true, "panel": "dedicated" }
+    }
+  ],
+  "inputs": [{ "id": "orbitPrompt", "type": "promptString", "description": "Task for Orbit" }]
+}

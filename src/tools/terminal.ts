@@ -127,8 +127,10 @@ export const executeCommandTool: Tool = defineTool({
 
     // Before any early return: a command that timed out or was cancelled may
     // still have written files, and those have to be undoable too.
+    let changedFiles: boolean | undefined;
     if (snapshot) {
       const recorded = await context.checkpoints?.recordExternalChanges(snapshot);
+      changedFiles = Boolean(recorded);
       if (recorded) {
         context.progress(`${recorded} file${recorded === 1 ? '' : 's'} changed — /undo can revert`);
       }
@@ -177,6 +179,7 @@ export const executeCommandTool: Tool = defineTool({
         ok: exitCode === 0,
         metadata: {
           exitCode,
+          changedFiles,
           durationMs: result.durationMs,
           truncated: result.truncated,
           lines: output ? output.split('\n').length : 0,

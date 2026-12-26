@@ -27,6 +27,22 @@ export async function loadCustomCommands(roots: string[]): Promise<CustomCommand
   const found = new Map<string, CustomCommandFile>();
 
   for (const root of roots) {
+    for (const dir of ['.agents/skills', '.orbit/skills']) {
+      const base = path.join(root, dir);
+      const entries = await fs.readdir(base, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(entry.name)) continue;
+        const file = path.join(base, entry.name, 'SKILL.md');
+        try {
+          const relative = path.relative(await fs.realpath(root), await fs.realpath(file));
+          if (relative.startsWith('..') || path.isAbsolute(relative) || (await fs.stat(file)).size > 128_000) continue;
+          const { body, description } = parseCommandFile(await fs.readFile(file, 'utf8'));
+          if (!body) continue;
+          const name = 'skill-' + entry.name;
+          found.set(name, { name, description: description || entry.name, template: body, source: relative });
+        } catch { /* Missing or unreadable optional skill. */ }
+      }
+    }
     for (const relative of COMMAND_DIRS) {
       const dir = path.join(root, relative);
       let entries: string[];

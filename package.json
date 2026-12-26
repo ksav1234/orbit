@@ -1,6 +1,6 @@
 {
   "name": "orbit-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Orbit \u2014 AI that works inside your workspace.",
   "type": "module",
   "license": "MIT",
@@ -14,6 +14,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
@@ -41,6 +42,7 @@
     "react": "^19.2.8",
     "string-width": "^7.2.0",
     "strip-ansi": "^7.2.0",
+    "typescript": "^5.9.3",
     "zod": "^3.25.76",
     "zod-to-json-schema": "^3.25.2"
   },
@@ -49,7 +51,6 @@
     "@types/react": "^19.2.18",
     "ink-testing-library": "^4.0.0",
     "tsx": "^4.23.12",
-    "typescript": "^5.9.3",
     "vitest": "^3.2.7"
   },
   "optionalDependencies": {

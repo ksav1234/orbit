@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { parseSSE } from '../providers/http.js';
 import { childEnv } from '../util/env.js';
 import { CancelledError, OrbitError } from '../util/errors.js';
 import { prepareSpawn } from '../util/process.js';
@@ -46,7 +47,7 @@ export interface McpCallResult {
 }
 
 /**
- * Minimal MCP client over stdio.
+ * MCP tool client over stdio or Streamable HTTP.
  *
  * Implements the handshake, `tools/list` and `tools/call` — the surface Orbit
  * needs to expose a server's tools. Framing is newline-delimited JSON-RPC,
@@ -66,6 +67,10 @@ export class McpClient {
   private tools: McpToolDescriptor[] = [];
   private started = false;
   private closed = false;
+  private readonly shutdown = new AbortController();
+  private get modern(): boolean {
+    return this.config.protocolVersion === '2026-07-28' || this.config.transport === 'http';
+  }
 
   constructor(id: string, config: McpServerConfig) {
     this.id = id;
@@ -89,6 +94,7 @@ export class McpClient {
     if (this.started) return this.tools;
     this.started = true;
 
+    if (this.config.transport === 'http') return this.discover();
     // MCP servers are almost always launched with `npx`, which is a batch shim
     // on Windows and cannot be spawned directly.
     const prepared = prepareSpawn(this.config.command, this.config.args);
@@ -138,17 +144,36 @@ export class McpClient {
       this.failAll(new OrbitError(`MCP server "${this.id}" exited (code ${code}).`, { kind: 'tool' }));
     });
 
+    if (this.modern) return this.discover();
     const initialize = (await this.request('initialize', {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      clientInfo: { name: 'orbit', version: '0.1.0' },
+      clientInfo: { name: 'orbit', version: '0.2.0' },
     })) as { serverInfo?: { name?: string; version?: string } };
 
     this.serverInfo = initialize?.serverInfo ?? {};
     this.notify('notifications/initialized', {});
 
-    const listed = (await this.request('tools/list', {})) as { tools?: McpToolDescriptor[] };
-    this.tools = (listed?.tools ?? []).filter((tool) => typeof tool.name === 'string');
+    return this.discover();
+  }
+
+  private async discover(): Promise<McpToolDescriptor[]> {
+    const tools: McpToolDescriptor[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await this.request('tools/list', cursor ? { cursor } : {}) as {
+        tools: McpToolDescriptor[]; nextCursor?: string;
+      };
+      if (!Array.isArray(page?.tools)) throw new Error('Invalid MCP tool list.');
+      tools.push(...page.tools.filter(tool => typeof tool?.name === 'string'));
+      cursor = page.nextCursor;
+      if (cursor && (typeof cursor !== 'string' || seen.has(cursor) || seen.size >= 100)) {
+        throw new Error('Invalid or excessive MCP pagination.');
+      }
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    this.tools = tools;
 
     log.info('mcp server ready', { id: this.id, name: this.name, tools: this.tools.length });
     return this.tools;
@@ -170,7 +195,8 @@ export class McpClient {
   }
 
   async stop(): Promise<void> {
-    if (!this.child || this.closed) return;
+    this.shutdown.abort();
+    if (!this.child || this.closed) { this.closed = true; return; }
     this.closed = true;
     this.failAll(new OrbitError('MCP server stopped.', { kind: 'tool' }));
     try {
@@ -238,7 +264,66 @@ export class McpClient {
     this.child.stdin.write(`${JSON.stringify(reply)}\n`);
   }
 
+  private async post(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
+    const url = new URL(this.config.command);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (url.username || url.password || !(url.protocol === 'https:' || (local && url.protocol === 'http:'))) {
+      throw new Error('Use an HTTPS MCP endpoint or a local HTTP server.');
+    }
+    const id = this.nextId++;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (signal?.aborted) throw new CancelledError();
+    signal?.addEventListener('abort', abort, { once: true });
+    this.shutdown.signal.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, this.config.timeoutMs);
+    try {
+      const name = (params as { name?: string }).name;
+      const response = await fetch(url, {
+        method: 'POST', signal: controller.signal, redirect: 'error',
+        headers: {
+          'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+          'MCP-Protocol-Version': '2026-07-28', 'MCP-Method': method,
+          ...(name ? { 'MCP-Name': name } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      });
+      if (!response.ok) throw new Error(`MCP HTTP ${response.status}`);
+      const read = (rpc: JsonRpcResponse) => {
+        if (rpc.jsonrpc !== '2.0' || rpc.id !== id) throw new Error('Mismatched MCP response.');
+        if (rpc.error) throw new Error(rpc.error.message);
+        return rpc.result;
+      };
+      if (response.headers.get('content-type')?.startsWith('text/event-stream')) {
+        for await (const event of parseSSE(response, controller.signal)) {
+          if (!event.data) continue;
+          const rpc = JSON.parse(event.data) as JsonRpcResponse;
+          if (rpc.id === id && !rpc.method) return read(rpc);
+        }
+        throw new Error('MCP stream ended without a result.');
+      }
+      return read(await response.json() as JsonRpcResponse);
+    } catch (error) {
+      if (signal?.aborted) throw new CancelledError();
+      if (controller.signal.aborted) throw new Error('MCP request timed out or stopped.');
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+      signal?.removeEventListener('abort', abort);
+      this.shutdown.signal.removeEventListener('abort', abort);
+    }
+  }
+
   private request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
+    if (this.modern) params = {
+      ...(params as object), _meta: {
+        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientCapabilities': {},
+        'io.modelcontextprotocol/clientInfo': { name: 'orbit', version: '0.2.0' },
+      },
+    };
+    if (this.config.transport === 'http' && !this.closed) return this.post(method, params, signal);
     if (!this.child?.stdin || this.closed) {
       return Promise.reject(
         new OrbitError(`MCP server "${this.id}" is not running.`, { kind: 'tool' }),

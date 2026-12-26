@@ -294,6 +294,7 @@ export function verifyConfigFor(
   workspace: WorkspaceInfo,
   explicitKeys: ReadonlySet<string> = new Set(),
 ): VerifyConfig {
+  if (config.required) config = { ...config, enabled: true };
   if (!isOwnSource(workspace)) return config;
   return {
     ...config,

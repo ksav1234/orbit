@@ -34,6 +34,8 @@ export interface SessionRecord {
   messageCount: number;
   /** Standing instructions pinned for this session. */
   pinned?: Pin[];
+  plan?: import('../agent/planner.js').PlanStep[];
+  progress?: { request: string; reason: string; changedFiles: string[]; verification?: string; checkpoint?: number };
 }
 
 export interface SessionSummary {
@@ -65,6 +67,11 @@ const RecordSchema = z.object({
     })
     .default({ promptTokens: 0, completionTokens: 0, totalTokens: 0 }),
   messageCount: z.number().default(0),
+  plan: z.array(z.object({ title: z.string(), status: z.enum(['pending', 'active', 'done', 'skipped']) })).optional(),
+  progress: z.object({
+    request: z.string(), reason: z.string(), changedFiles: z.array(z.string()),
+    verification: z.string().optional(), checkpoint: z.number().optional(),
+  }).optional(),
   pinned: z
     .array(
       z.object({

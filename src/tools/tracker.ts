@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -24,18 +25,23 @@ interface ReadRecord {
   mtimeMs: number;
   at: number;
   size: number;
+  digest?: string;
+}
+
+function digest(content: string | Buffer): string {
+  return createHash('sha256').update(content).digest('hex');
 }
 
 export class FileReadTracker {
   private readonly reads = new Map<string, ReadRecord>();
 
-  noteRead(absolutePath: string, mtimeMs: number, size = 0): void {
-    this.reads.set(key(absolutePath), { mtimeMs, at: Date.now(), size });
+  noteRead(absolutePath: string, mtimeMs: number, size = 0, content?: string | Buffer): void {
+    this.reads.set(key(absolutePath), { mtimeMs, at: Date.now(), size, digest: content === undefined ? undefined : digest(content) });
   }
 
   /** Record a write Orbit performed, so its own change does not look stale. */
-  noteWrite(absolutePath: string, mtimeMs: number, size = 0): void {
-    this.noteRead(absolutePath, mtimeMs, size);
+  noteWrite(absolutePath: string, mtimeMs: number, size = 0, content?: string | Buffer): void {
+    this.noteRead(absolutePath, mtimeMs, size, content);
   }
 
   forget(absolutePath: string): void {
@@ -92,8 +98,10 @@ export class FileReadTracker {
     // the read can leave mtime looking unchanged.
     const sizeChanged = currentSize !== known.size;
 
+    const contentsChanged = !mtimeChanged && !sizeChanged && known.digest !== undefined &&
+      digest(await fs.readFile(absolutePath)) !== known.digest;
     return {
-      verdict: mtimeChanged || sizeChanged ? 'stale' : 'ok',
+      verdict: mtimeChanged || sizeChanged || contentsChanged ? 'stale' : 'ok',
       readAt: known.at,
       knownMtimeMs: known.mtimeMs,
       currentMtimeMs,

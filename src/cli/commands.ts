@@ -152,6 +152,25 @@ async function resizeContext(spec: string, context: SlashContext): Promise<void>
 
 export const SLASH_COMMANDS: SlashCommand[] = [
   {
+    name: 'rules',
+    description: 'List project instructions active for the latest request',
+    run(_, context) {
+      context.print(context.agent.activeRules().join('\n') || 'No active project instruction files.');
+    },
+  },
+  {
+    name: 'progress',
+    description: 'Show the last saved task, checks and recovery state',
+    run(_, context) {
+      const p = context.agent.sessionRecord.progress;
+      context.print(!p ? 'No saved task.' : [
+        p.request, 'Status: ' + p.reason, 'Verification: ' + (p.verification ?? 'pending'),
+        'Checkpoint: ' + (p.checkpoint ?? 'none'), 'Touched: ' + (p.changedFiles.join(', ') || 'none recorded'),
+        context.agent.planner.describe(),
+      ].join('\n'));
+    },
+  },
+  {
     name: 'help',
     description: 'Show available commands and keyboard shortcuts',
     aliases: ['?'],
@@ -254,7 +273,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
           .map((provider) => {
             const marker = provider.id === activeId ? '●' : ' ';
             const key = context.config.apiKeySource(provider.id);
-            const keyLabel =
+            const keyLabel = provider.kind === 'codex-cli' ? 'CLI login' :
               key === 'env'
                 ? `env:${provider.apiKeyEnv}`
                 : key === 'store'
@@ -292,6 +311,10 @@ export const SLASH_COMMANDS: SlashCommand[] = [
 
       // An environment variable outranks the stored key, so changing the stored
       // one would appear to do nothing. Say so rather than letting it confuse.
+      if (provider.kind === 'codex-cli') {
+        context.notice('Use orbit login codex to reconnect.', 'warning');
+        return;
+      }
       if (context.config.apiKeySource(target) === 'env') {
         context.notice(
           `${provider.label} is using ${provider.apiKeyEnv} from your environment, which takes precedence. Unset it first, or change the variable.`,

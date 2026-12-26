@@ -1,3 +1,5 @@
+import { ResponsesProvider } from './responses.js';
+import { CodexProvider } from './codex.js';
 import { OrbitError } from '../util/errors.js';
 import type { ProviderConfig } from '../config/schema.js';
 import { AnthropicProvider } from './anthropic.js';
@@ -37,6 +39,7 @@ export function createProvider(options: CreateProviderOptions): AIProvider {
     });
   }
 
+  if (config.kind === 'codex-cli') return new CodexProvider(config.id, model, config.contextWindow);
   if (!apiKey && !isLocalEndpoint(config.baseURL)) {
     const envHint = config.apiKeyEnv ? `Set ${config.apiKeyEnv}, or run: orbit provider add` : 'Run: orbit provider add';
     throw new OrbitError(`No API key configured for ${config.label}.`, {
@@ -58,6 +61,7 @@ export function createProvider(options: CreateProviderOptions): AIProvider {
     contextWindow: config.contextWindow,
   };
 
+  if (config.kind === 'openai-responses') return new ResponsesProvider(shared);
   if (config.kind === 'anthropic') return new AnthropicProvider(shared);
   if (config.kind === 'gemini') return new GeminiProvider(shared);
 

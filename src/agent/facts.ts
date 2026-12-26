@@ -131,7 +131,19 @@ export class ProjectFacts {
     if (this.loaded) return;
     this.loaded = true;
     const parsed = await this.readFile();
-    if (parsed) this.facts = parsed;
+    if (parsed) {
+      const manifests = ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock',
+        'Cargo.toml', 'Cargo.lock', 'go.mod', 'pyproject.toml', 'requirements.txt'];
+      const updated = Math.max(0, ...await Promise.all(manifests.map(file =>
+        fs.stat(path.join(this.workspace, file)).then(s => Math.floor(s.mtimeMs)).catch(() => 0))));
+      this.facts = parsed.filter(fact => {
+        const observed = Date.parse(fact.at);
+        const stale = observed < updated || (fact.status === 'unavailable' && Date.now() - observed > 7 * 86_400_000);
+        if (stale) this.removed.add(fact.command);
+        return !stale;
+      });
+      if (this.removed.size) this.dirty = true;
+    }
   }
 
   private async readFile(): Promise<ProjectFact[] | null> {

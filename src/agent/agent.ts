@@ -1,3 +1,6 @@
+import { routeFor } from './routing.js';
+import { TaskBudget } from './budget.js';
+import { estimateTokens } from '../context/tokenizer.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { OrbitConfig, ToolsConfig } from '../config/schema.js';
@@ -48,7 +51,7 @@ import { LessonStore, looksLikeStandingCorrection } from './lessons.js';
 import { ProjectFacts, classifyCommand, unavailableReason, type CommandRole } from './facts.js';
 import { SessionMemory } from './memory.js';
 import { OrbitError } from '../util/errors.js';
-import { buildSystemPrompt, PROJECT_INSTRUCTION_FILES, RED_TEAM_SECTION } from './prompts.js';
+import { buildSystemPrompt, FALLBACK_PROTOCOL_INSTRUCTIONS, PROJECT_INSTRUCTION_FILES, RED_TEAM_SECTION } from './prompts.js';
 
 const log = createLogger('agent');
 
@@ -196,7 +199,7 @@ export class Agent {
    */
   private readonly shellSession: ShellSession;
   /** Who the session started with, to return to after a failover. */
-  private readonly primary: { provider: AIProvider; model: string; label: string };
+  private primary: { provider: AIProvider; model: string; label: string };
   /** What this workspace has taught Orbit in earlier sessions. */
   private lessons: LessonStore | undefined;
   /** How this project is built and checked, learned from commands that ran. */
@@ -214,8 +217,10 @@ export class Agent {
   private rollbackRequested = false;
   private persistChain: Promise<void> = Promise.resolve();
   private lastPersist = 0;
+  private taskBudget?: TaskBudget;
   /** Whether this turn ran anything that could have changed the workspace. */
   private turnChangedFiles = false;
+  private readonly changedPaths = new Set<string>();
   private projectInstructions = '';
   private running = false;
 
@@ -253,6 +258,8 @@ export class Agent {
 
     if (options.session) {
       this.context.restore(options.session.entries);
+      this.restoreProgress(options.session);
+      if (options.session.plan) this.planner.set(options.session.plan);
       this.toolHistory = [...options.session.toolHistory];
       Object.assign(this.usage, options.session.usage);
     }
@@ -359,6 +366,7 @@ export class Agent {
 
   /** Swap provider/model mid-session (`/model`, `/provider`). */
   async switchProvider(provider: AIProvider, model: string, label: string): Promise<void> {
+    this.primary = { provider, model, label };
     this.options = { ...this.options, provider, model, providerLabel: label };
     const window = this.windowFor(provider, model);
     this.windowSource = window.source;
@@ -413,21 +421,30 @@ export class Agent {
       this.options.workspace,
       this.options.explicitVerifyKeys,
     );
-    if (!config.enabled || initial.reason !== 'complete') return initial;
+    if (!config.enabled || initial.reason !== 'complete') {
+      return { ...initial, verification: { status: config.enabled ? 'skipped' : 'disabled', rounds: 0, checks: [] } };
+    }
 
-    if (config.onlyOnChange && !this.turnChangedFiles) return initial;
+    if (config.onlyOnChange && !config.required && !this.turnChangedFiles) {
+      return { ...initial, verification: { status: 'skipped', rounds: 0, checks: [] } };
+    }
 
-    const checks = checksFor(config, this.options.workspace);
+    const discover = async () => {
+      if (!config.commands.length) await this.refreshWorkspace();
+      return checksFor(config, this.options.workspace);
+    };
+    const checks = await discover();
     if (checks.length === 0) {
-      log.debug('nothing to verify with in this workspace');
-      return initial;
+      this.emit({ type: 'notice', message: 'No project checks found. Nothing was verified.' });
+      return { ...initial, reason: config.required ? 'verification-failed' : initial.reason,
+        verification: { status: 'unavailable', rounds: 0, checks: [] } };
     }
 
     let result = initial;
     let previousSignature = '';
 
     for (let round = 1; round <= config.maxRounds + 1; round++) {
-      if (signal.aborted) return result;
+      if (signal.aborted) return { ...result, reason: 'cancelled' };
 
       const outcome = await runChecks({
         checks,
@@ -456,7 +473,19 @@ export class Agent {
         });
       }
 
-      if (signal.aborted || !outcome.ran) return result;
+      const unavailable = outcome.outcomes.some(c => c.unavailable);
+      result.verification = {
+        status: signal.aborted ? 'cancelled' : !outcome.passed ? 'failed' :
+          !outcome.ran || unavailable ? 'unavailable' : 'passed',
+        rounds: round,
+        checks: outcome.outcomes.map(c => ({ label: c.check.label, durationMs: c.durationMs,
+          status: c.unavailable ? 'unavailable' : c.passed ? 'passed' : 'failed' })),
+      };
+      if (signal.aborted) return { ...result, reason: 'cancelled' };
+      if (outcome.passed && (!outcome.ran || unavailable)) {
+        this.emit({ type: 'notice', message: 'Some verification commands were unavailable. Review the checks.' });
+        return { ...result, reason: config.required ? 'verification-failed' : result.reason };
+      }
       if (outcome.passed) {
         this.emit({ type: 'notice', message: successSummary(outcome, round) });
         return result;
@@ -474,7 +503,8 @@ export class Agent {
       if (round > config.maxRounds) break;
 
       this.context.addSystemNote(failureReport(outcome, round, config.maxRounds));
-      result = await loop.run(signal, { announceStart: false, announceEnd: false });
+      const repair = await loop.run(signal, { announceStart: false, announceEnd: false });
+      result = { ...repair, iterations: result.iterations + repair.iterations, verification: result.verification };
       if (result.reason !== 'complete') return result;
     }
 
@@ -486,7 +516,7 @@ export class Agent {
     // The rollback itself happens after the turn's checkpoint is committed —
     // until then there is nothing recorded to undo.
     this.rollbackRequested = config.rollbackOnFailure;
-    return result;
+    return { ...result, reason: 'verification-failed' };
   }
 
   /**
@@ -496,17 +526,19 @@ export class Agent {
    * of asking for it. Off by default: a partly-working change is often still
    * worth having and looking at.
    */
-  private async rollbackIfRequested(): Promise<void> {
+  private async rollbackIfRequested(result: TurnResult, committed: boolean): Promise<void> {
     if (!this.rollbackRequested) return;
     this.rollbackRequested = false;
-
-    const undone = await this.options.checkpoints?.undoLast();
-    if (undone) {
-      this.emit({
-        type: 'notice',
-        message: `Rolled the turn back: ${undone.result.restored.length} file(s) restored.`,
-      });
-    }
+    const undone = committed ? await this.options.checkpoints?.undoLast() : null;
+    const { restored, skipped } = undone?.result ?? { restored: [], skipped: [] };
+    const status = !undone ? 'unavailable' : skipped.length ? 'partial' : 'restored';
+    result.rollback = { status, restored, skipped };
+    const message = !undone ? 'Rollback unavailable. No checkpoint was recorded for this turn.'
+      : skipped.length ? `Partial rollback: restored ${restored.length}, skipped ${skipped.map(s => s.path).join(', ')}.`
+      : `Rolled the turn back: ${restored.length} file(s) restored.`;
+    this.emit({ type: 'notice', message });
+    this.context.addSystemNote(message);
+    await this.refreshWorkspace();
   }
 
   // ── failover ─────────────────────────────────────────────────────────────
@@ -737,14 +769,22 @@ export class Agent {
    * Send a user turn and run the agent loop to completion. Returns when the
    * model stops requesting tools, the turn is cancelled, or an error occurs.
    */
-  async send(input: string, attachments: ContentPart[] = []): Promise<TurnResult> {
+  async send(input: string, attachments: ContentPart[] = [], continuation = false): Promise<TurnResult> {
     if (this.running) {
       throw new Error('Agent is already running a turn');
     }
 
     this.running = true;
     this.turnChangedFiles = false;
+    this.rollbackRequested = false;
+    this.changedPaths.clear();
     this.controller = new AbortController();
+    if (!continuation) this.taskBudget = new TaskBudget(this.options.config.agent.taskBudget, this.options.config.pricing);
+    const deadline = this.taskBudget?.deadline;
+    let expired = false;
+    const timeOut = () => { expired = true; this.controller?.abort(); };
+    if (deadline && deadline <= Date.now()) timeOut();
+    const timer = deadline ? setTimeout(timeOut, Math.max(0, deadline - Date.now())) : undefined;
 
     try {
       // A standing rule stated in passing is still a standing rule, and it is
@@ -758,7 +798,13 @@ export class Agent {
 
       // With more lessons than fit, which ones are shown depends on what is
       // being asked; while they all fit the prompt stays the same.
-      this.currentRequest = input;
+      this.currentRequest = continuation ? this.currentRequest : input;
+      const guidance = await this.readProjectInstructions(this.currentRequest);
+      if (this.projectInstructions !== guidance) {
+        this.projectInstructions = guidance;
+        this.refreshSystemPrompt();
+      }
+      this.session.progress = { request: this.currentRequest, reason: 'running', changedFiles: [] };
       if (this.lessons && !this.lessons.fitsIn(this.options.config.agent.lessonTokens)) {
         this.refreshSystemPrompt();
       }
@@ -782,6 +828,16 @@ export class Agent {
         }
       }
 
+      const route = routeFor(this.currentRequest, attachments.some(a => a.type === 'image'), this.options.config.agent.routes);
+      if (route && route !== this.options.provider.id) {
+        const candidate = this.options.providerFor?.(route);
+        if (candidate && (!attachments.length || candidate.provider.supportsVision(candidate.model))) {
+          this.adoptProvider(candidate);
+          this.emit({ type: 'notice', message: 'Task routed to ' + candidate.label + ' (' + candidate.model + ').' });
+        } else {
+          this.emit({ type: 'notice', message: 'Configured task route unavailable. Keeping the current provider.' });
+        }
+      }
       const loop = new AgentLoop({
         provider: this.options.provider,
         model: this.options.model,
@@ -790,6 +846,7 @@ export class Agent {
         permissions: this.options.permissions,
         config: this.options.config.agent,
         optimizer: this.optimizer,
+        budget: this.taskBudget,
         usageStats: {
           averageCompletion: () => this.usageTracker.averageCompletion(),
           peakCompletion: () => this.usageTracker.peakCompletion(),
@@ -817,11 +874,11 @@ export class Agent {
       // handed back. Runs only when something was actually changed.
       result = await this.verifyAndRepair(result, loop, this.controller.signal);
 
-      await this.runHooks('turn-end', {
-        turn: this.turnNumber(),
-        turnEndReason: result.reason,
-      });
-
+      if (expired) {
+        result.reason = 'budget-exhausted';
+        this.emit({ type: 'notice', message: 'Task deadline reached.' });
+      }
+      // Finalize the outcome before reporting it to hooks or the UI.
       // Close the checkpoint even on cancellation: files already written have
       // to be undoable, or a half-finished turn would be stranded.
       const checkpoint = await this.options.checkpoints?.commitTurn(input);
@@ -831,9 +888,15 @@ export class Agent {
 
       // Without a checkpoint for this turn, undoLast() would revert the
       // previous, unrelated turn instead.
-      if (checkpoint) await this.rollbackIfRequested();
-      else this.rollbackRequested = false;
+      for (const file of checkpoint?.files ?? []) this.changedPaths.add(file.path);
+      result.changedFiles = [...this.changedPaths];
+      await this.rollbackIfRequested(result, !!checkpoint);
+      await this.runHooks('turn-end', { turn: this.turnNumber(), turnEndReason: result.reason });
 
+      this.session.progress = {
+        request: this.currentRequest, reason: result.reason, changedFiles: result.changedFiles,
+        verification: result.verification?.status, checkpoint: this.checkpoints?.latest()?.turn,
+      };
       await this.settleFacts();
 
       this.emit({ type: 'turn-end', reason: result.reason, iterations: result.iterations });
@@ -841,6 +904,7 @@ export class Agent {
       await this.persist();
       return result;
     } finally {
+      clearTimeout(timer);
       this.running = false;
       this.controller = null;
     }
@@ -936,8 +1000,19 @@ export class Agent {
     // Tracked here rather than read off the checkpoint manager, which reports
     // nothing when checkpointing is switched off — and verification would then
     // silently never run.
-    if (result.ok && this.options.registry.get(name)?.readOnly === false) {
+    const changed = name === 'execute_command'
+      ? result.metadata?.changedFiles !== false
+      : result.ok && this.options.registry.get(name)?.readOnly === false;
+    if (changed || this.options.checkpoints?.hasPendingChanges) {
       this.turnChangedFiles = true;
+      const file = filePathFromArgs(args);
+      if (file && changed) this.changedPaths.add(file);
+      if (name === 'move_file' && changed) {
+        const move = args as { source: string; destination: string };
+        this.changedPaths.add(move.source);
+        this.changedPaths.add(move.destination);
+      }
+      if (this.session.progress) this.session.progress.changedFiles = [...this.changedPaths];
     }
   }
 
@@ -980,15 +1055,14 @@ export class Agent {
    * and only its final report comes back. Tool output it gathers is discarded
    * with its context, which is the entire point.
    */
-  private async runDelegate(request: DelegateRequest): Promise<DelegateResult> {
+  private async runDelegate(request: DelegateRequest, depth = (this.options.depth ?? 0) + 1): Promise<DelegateResult> {
     const subagents = this.options.config.subagents;
-    const depth = (this.options.depth ?? 0) + 1;
 
     const registry = new ToolRegistry();
     const allowed = request.tools;
     for (const tool of this.options.registry.list()) {
       // A sub-agent investigates; pinning rules for the session is the parent's call.
-      if (tool.name === 'task' || tool.name === 'update_plan' || tool.name === 'pin_instruction') continue;
+      if ((tool.name === 'task' && depth >= subagents.maxDepth) || tool.name === 'update_plan' || tool.name === 'pin_instruction') continue;
       if (allowed && !allowed.includes(tool.name)) continue;
       registry.register(tool);
     }
@@ -1004,6 +1078,9 @@ export class Agent {
     context.setSystemPrompt(
       [
         SUBAGENT_SYSTEM_PROMPT,
+        this.projectInstructions,
+        this.options.provider.supportsTools(this.options.model) ? '' : FALLBACK_PROTOCOL_INSTRUCTIONS(registry.names()),
+        this.memory.pins.render(),
         '',
         '---',
         '',
@@ -1027,12 +1104,13 @@ export class Agent {
       registry,
       permissions: this.options.permissions,
       config: { ...this.options.config.agent, maxIterations: subagents.maxIterations },
+      budget: this.taskBudget,
       optimizer: this.optimizer,
       createToolContext: (signal, progress, limits) => ({
         ...this.createToolContext(signal, progress, limits),
         shellSession,
         // Depth is enforced by omitting `delegate` below the limit.
-        delegate: depth < subagents.maxDepth ? (nested) => this.runDelegate(nested) : undefined,
+        delegate: depth < subagents.maxDepth ? (nested) => this.runDelegate(nested, depth + 1) : undefined,
         progress: (message: string) => request.progress(message),
       }),
       emit: (event) => {
@@ -1077,6 +1155,8 @@ export class Agent {
     this.summarize(transcript, signal);
 
   private async summarize(transcript: string, signal?: AbortSignal): Promise<string> {
+    const reservation = this.running ? this.taskBudget?.reserve(this.options.provider.id,
+      this.options.model, estimateTokens(SUMMARIZER_PROMPT + transcript) + 12, 3000) : undefined;
     const response = await this.options.provider.chat({
       model: this.options.model,
       messages: [
@@ -1086,9 +1166,10 @@ export class Agent {
       temperature: 0,
       // Headroom for reasoning models, which otherwise spend it all thinking
       // and return an empty summary.
-      maxTokens: 3_000,
+      maxTokens: reservation?.output ?? 3_000,
       signal,
     });
+    reservation?.settle(response.usage);
     if (response.usage) {
       // A summary request can carry most of a window; it is part of the bill.
       this.handleEvent({
@@ -1164,20 +1245,39 @@ export class Agent {
     return { attachments, notices };
   }
 
-  private async readProjectInstructions(): Promise<string> {
-    for (const file of PROJECT_INSTRUCTION_FILES) {
-      const full = path.join(this.options.sandbox.root, file);
+  activeRules(): string[] {
+    return [...this.projectInstructions.matchAll(/^\(from (.+)\)$/gm)].map(m => m[1]!);
+  }
+
+  private async readProjectInstructions(input = ''): Promise<string> {
+    const sandbox = this.options.sandbox;
+    const dirs = new Set(['.']);
+    for (const candidate of extractPathCandidates(input).slice(0, 8)) {
       try {
-        const text = await fs.readFile(full, 'utf8');
-        if (text.trim()) {
-          log.info('loaded project instructions', { file });
-          return `(from ${file})\n\n${text.trim().slice(0, 8000)}`;
-        }
-      } catch {
-        // Try the next candidate.
+        const target = await sandbox.resolveReal(candidate);
+        const segments = path.dirname(path.relative(sandbox.root, target.absolute)).split(path.sep);
+        if (segments[0] === '..') continue;
+        for (let i = 1; i <= Math.min(segments.length, 8); i++) dirs.add(path.join(...segments.slice(0, i)));
+      } catch { /* Only authorized project paths contribute instructions. */ }
+    }
+    const blocks: string[] = [];
+    let remaining = 24_000;
+    for (const dir of dirs) {
+      for (const file of [...PROJECT_INSTRUCTION_FILES].reverse()) {
+        if (remaining <= 0) break;
+        const relative = path.join(dir, file);
+        try {
+          const resolved = await sandbox.resolveReal(relative);
+          if ((await fs.stat(resolved.absolute)).size > 256_000) continue;
+          const body = (await fs.readFile(resolved.absolute, 'utf8')).trim().slice(0, Math.min(8000, remaining));
+          if (!body) continue;
+          blocks.push(`(from ${relative})\n\n${body}`);
+          remaining -= body.length;
+        } catch { /* Optional project instructions. */ }
       }
     }
-    return '';
+    if (!blocks.length) return '';
+    return 'Use closer rules only in their directory. Later rules take priority within a directory.\n' + blocks.join('\n\n');
   }
 
   // ── persistence ──────────────────────────────────────────────────────────
@@ -1199,6 +1299,7 @@ export class Agent {
       usage: { ...this.usage },
       messageCount: this.context.length,
       pinned: [...this.memory.pins.list()],
+      plan: [...this.planner.current],
       provider: {
         id: this.options.provider.id,
         label: this.options.providerLabel,
@@ -1212,39 +1313,49 @@ export class Agent {
     }
   }
 
+  private restoreProgress(record: SessionRecord): void {
+    const progress = record.progress;
+    if (!progress || progress.reason === 'complete') return;
+    this.context.addSystemNote('Resuming a task stopped with status ' + progress.reason +
+      '. Inspect current files and checks before repeating any action. Last verification: ' +
+      (progress.verification ?? 'unknown') + '. Recorded paths: ' + progress.changedFiles.join(', '));
+  }
+
   /** Replace the live conversation with a stored session. */
-  adoptSession(record: SessionRecord): void {
+  async adoptSession(record: SessionRecord): Promise<void> {
+    if (this.running) throw new Error('Wait for the current turn to finish before changing sessions.');
+    if (path.relative(this.options.sandbox.root, record.workspace)) {
+      throw new Error('This session belongs to another workspace. Open Orbit there to resume it.');
+    }
+    const checkpoints = await this.options.checkpoints?.forSession(record.id);
+    this.options.checkpoints = checkpoints;
+    this.fileTracker.clear();
+    this.shellSession.reset();
+    this.currentRequest = record.progress?.request ?? '';
+    this.projectInstructions = await this.readProjectInstructions(this.currentRequest);
     this.session = record;
     this.context.clear();
     this.context.restore(record.entries);
+    this.restoreProgress(record);
     this.toolHistory = [...record.toolHistory];
     this.usage.promptTokens = record.usage.promptTokens;
     this.usage.completionTokens = record.usage.completionTokens;
     this.usage.totalTokens = record.usage.totalTokens;
-    this.planner.clear();
+    this.planner.set(record.plan ?? []);
     this.attachMemory();
     this.refreshSystemPrompt();
   }
 
   /** Start a fresh conversation, keeping provider and workspace. */
-  reset(): void {
-    this.context.clear();
-    this.planner.clear();
-    this.toolHistory = [];
-    this.usage.promptTokens = 0;
-    this.usage.completionTokens = 0;
-    this.usage.totalTokens = 0;
-    this.session = newSessionRecord({
+  async reset(): Promise<void> {
+    await this.adoptSession(newSessionRecord({
       workspace: this.options.sandbox.root,
       provider: {
         id: this.options.provider.id,
         label: this.options.providerLabel,
         model: this.options.model,
       },
-    });
-    // A fresh session starts with no pins and an empty archive of its own.
-    this.attachMemory();
-    this.refreshSystemPrompt();
+    }));
   }
 }
 

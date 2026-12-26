@@ -1,3 +1,4 @@
+import { login } from './login.js';
 import type { ConfigManager } from '../config/manager.js';
 import {
   PROVIDER_PRESETS,
@@ -31,24 +32,30 @@ import { ORBIT_LOGO_SMALL, TAGLINE } from '../ui/theme.js';
 export async function runProviderWizard(
   config: ConfigManager,
   options: { firstRun?: boolean } = {},
-): Promise<ProviderConfig | null> {
+): Promise<ProviderConfig | 'handoff' | null> {
   if (options.firstRun) {
     print();
     print(ui.title(ORBIT_LOGO_SMALL[0] ?? 'ORBIT'));
     print(ui.dim(TAGLINE));
     print();
-    print('Orbit uses your own AI provider and your own API key.');
+    print('Choose browser sign-in, a local model or an API provider.');
     print(ui.dim('Keys are stored in ~/.orbit/credentials and never printed or logged.'));
   }
 
   const presetId = await select(
     'Provider',
-    PROVIDER_PRESETS.map((preset) => ({
-      value: preset.id,
-      label: preset.label,
-      description: preset.description,
-    })),
+    [
+      { value: 'login-codex', label: 'Codex — sign in with ChatGPT', description: 'Browser login via the official Codex CLI' },
+      { value: 'login-claude', label: 'Claude Code — browser login', description: 'Separate official CLI. Choose Anthropic for Orbit tools.' },
+      ...PROVIDER_PRESETS.map((preset) => ({
+        value: preset.id,
+        label: preset.label,
+        description: preset.description,
+      })),
+    ],
   );
+  if (presetId === 'login-codex') return login(config, 'codex');
+  if (presetId === 'login-claude') return login(config, 'claude');
 
   const preset = presetById(presetId);
   if (!preset) return null;
@@ -228,7 +235,7 @@ async function runConfigScreenOnce(config: ConfigManager): Promise<boolean> {
     ['Model', active?.model ?? '-'],
     [
       'API key',
-      active
+      active?.kind === 'codex-cli' ? 'Codex CLI login' : active
         ? config.apiKeySource(active.id) === 'env'
           ? `from ${active.apiKeyEnv}`
           : maskKey(config.apiKey(active.id))
@@ -512,6 +519,10 @@ async function runConfigScreenOnce(config: ConfigManager): Promise<boolean> {
     case 'key': {
       if (!active) {
         printError(ui.warn('Configure a provider first.'));
+        break;
+      }
+      if (active.kind === 'codex-cli') {
+        print(ui.dim('Run orbit login codex to reconnect.'));
         break;
       }
       if (config.apiKeySource(active.id) === 'env') {

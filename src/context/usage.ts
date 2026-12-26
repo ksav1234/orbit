@@ -73,6 +73,7 @@ export interface UsageTotals {
 
 /** Money spent, for models the user has priced. */
 export interface CostEstimate {
+  byCurrency?: Array<{ currency: string; input: number; output: number; total: number }>;
   currency: string;
   input: number;
   output: number;
@@ -313,9 +314,7 @@ export class UsageTracker {
           }))
         : [...this.sessionByKey.entries()].map(([key, value]) => ({ key, ...value }));
 
-    let input = 0;
-    let output = 0;
-    let currency = 'USD';
+    const groups = new Map<string, { currency: string; input: number; output: number; total: number }>();
     const unpriced: string[] = [];
 
     for (const entry of entries) {
@@ -328,17 +327,23 @@ export class UsageTracker {
         if (entry.prompt + entry.completion > 0) unpriced.push(entry.key);
         continue;
       }
-      currency = price.currency;
+      const currency = price.currency.toUpperCase();
+      const group = groups.get(currency) ?? { currency, input: 0, output: 0, total: 0 };
+      groups.set(currency, group);
       // Cached input is billed at its own rate where one is configured;
       // otherwise at the full input rate, as before.
       const cached =
         price.cachedInputPerMillion !== undefined ? Math.min(entry.cached, entry.prompt) : 0;
-      input += ((entry.prompt - cached) / 1_000_000) * price.inputPerMillion;
-      input += (cached / 1_000_000) * (price.cachedInputPerMillion ?? 0);
-      output += (entry.completion / 1_000_000) * price.outputPerMillion;
+      group.input += ((entry.prompt - cached) / 1_000_000) * price.inputPerMillion;
+      group.input += (cached / 1_000_000) * (price.cachedInputPerMillion ?? 0);
+      group.output += (entry.completion / 1_000_000) * price.outputPerMillion;
     }
 
-    return { currency, input, output, total: input + output, unpriced };
+    const byCurrency = [...groups.values()].sort((a, b) => a.currency.localeCompare(b.currency));
+    for (const group of byCurrency) group.total = group.input + group.output;
+    if (byCurrency.length === 1) return { ...byCurrency[0]!, unpriced };
+    return { currency: byCurrency.length ? 'mixed' : 'USD', input: 0, output: 0, total: 0,
+      ...(byCurrency.length ? { byCurrency } : {}), unpriced };
   }
 }
 
@@ -356,6 +361,10 @@ function addUsage(existing: ModelUsage | undefined, delta: ModelUsage): ModelUsa
 }
 
 export function formatCost(estimate: CostEstimate): string {
+  if (estimate.byCurrency) {
+    return estimate.byCurrency.map(g => formatCost({ ...g, unpriced: [] })).join(' + ')
+      + (estimate.unpriced.length ? ` (+${estimate.unpriced.length} unpriced)` : '');
+  }
   if (estimate.total === 0 && estimate.unpriced.length > 0) {
     return `not priced (${estimate.unpriced.length} model${estimate.unpriced.length === 1 ? '' : 's'} without a configured rate)`;
   }

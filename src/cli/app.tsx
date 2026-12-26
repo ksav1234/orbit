@@ -180,7 +180,7 @@ export function App(props: AppProps): React.ReactElement {
   const [streamText, setStreamText] = useState('');
   const [reasoning, setReasoning] = useState('');
   const [activeTools, setActiveTools] = useState<ActiveTool[]>([]);
-  const [plan, setPlan] = useState<PlanStep[]>([]);
+  const [plan, setPlan] = useState<PlanStep[]>(() => [...agent.planner.current]);
   const [pendingPermission, setPendingPermission] = useState<{
     request: PermissionRequest;
     resolve: (choice: PermissionChoice, instruction?: string, hunks?: number[]) => void;
@@ -605,7 +605,7 @@ export function App(props: AppProps): React.ReactElement {
           `Auto mode: continuing on its own (${autoMode.continuationCount}/${limit}). Press ctrl+c to stop.`,
         );
         try {
-          await agent.send(next);
+          await agent.send(next, [], true);
         } catch (error) {
           reportTurnError(error);
           return;
@@ -772,7 +772,7 @@ export function App(props: AppProps): React.ReactElement {
               label: provider.label,
               current: provider.id === activeId,
               badge: `${provider.model ?? 'no model'} · ${
-                source === 'env' ? 'env key' : source === 'store' ? 'key set' : 'no key'
+                provider.kind === 'codex-cli' ? 'CLI login' : source === 'env' ? 'env key' : source === 'store' ? 'key set' : 'no key'
               }`,
             };
           }),
@@ -904,7 +904,7 @@ export function App(props: AppProps): React.ReactElement {
       },
       newSession: async () => {
         await agent.persist();
-        agent.reset();
+        await agent.reset();
         setPlan([]);
         setUsedTokens(agent.context.budget(registry.definitions()).used);
         notice('Started a new session.', 'success');
@@ -916,7 +916,7 @@ export function App(props: AppProps): React.ReactElement {
           return;
         }
         await agent.persist();
-        agent.adoptSession(record);
+        await agent.adoptSession(record);
         setUsedTokens(agent.context.budget(registry.definitions()).used);
         notice(
           `Resumed ${record.id} (${record.messageCount} messages, ${record.provider.model}).`,

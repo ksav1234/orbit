@@ -2,8 +2,8 @@
 
 **AI that works inside your workspace.**
 
-Orbit is a terminal-native, provider-agnostic AI coding agent. You bring your own
-provider and your own API key; Orbit gives the model a controlled set of tools for
+Orbit is a terminal-native coding agent. Connect Codex through ChatGPT, select a
+local model or configure an API provider. Orbit gives the model a set of tools for
 reading, searching, editing and running things inside a directory you explicitly
 authorize.
 
@@ -92,8 +92,7 @@ cd my-project
 orbit
 ```
 
-On first launch Orbit walks you through picking a provider, entering a key, and
-choosing a model. After that:
+On first launch, choose a provider and follow the setup prompts. Try a request like this.
 
 ```
 › Analyze this project and find the authentication problem.
@@ -101,6 +100,93 @@ choosing a model. After that:
 
 Orbit inspects the workspace, searches, reads the files it needs, and proposes
 changes. Anything that writes, deletes or runs a command asks you first.
+
+## Browser sign-in
+
+Run `orbit provider add` for the menu, or choose a client directly.
+
+```sh
+orbit login codex
+orbit
+```
+
+Install the official [Codex CLI](https://developers.openai.com/codex/auth/) first.
+It opens the browser or displays a link and handles the callback. For a terminal
+without a browser, use `orbit login codex --device`. After the CLI confirms the
+login, Orbit selects the `codex` provider. Orbit leaves credentials in Codex.
+Use `orbit provider use codex` to return to it later. The default model comes
+from Codex. Use `orbit --model <id>` for a one-run override.
+
+The adapter invokes a fresh [Codex exec](https://developers.openai.com/codex/noninteractive/)
+process per model call in a temporary directory with read-only mode, web search
+and the shell tool disabled. It sends the selected text conversation and tool
+schemas. Orbit processes text tool requests through its own approval loop. This
+adapter buffers responses, has no image input and cannot enforce a per-request
+output limit inside Codex. Use a recent CLI that supports the flags in
+`src/providers/codex.ts`. For API billing select OpenAI or OpenAI Responses.
+
+```sh
+orbit login claude
+orbit claude
+```
+
+These commands sign in to and launch the official Claude Code binary in the
+current directory. Claude Code runs its own session and approvals. Orbit does
+not receive subscription tokens. To use Claude inside Orbit, choose Anthropic
+in the provider menu with your API key. See [Anthropic's authentication rules](https://code.claude.com/docs/en/legal-and-compliance).
+
+## Task controls in 0.2.0
+
+- `orbit --require-checks --print --output json -p "fix the tests"` requires
+  usable, passing project checks. Only run project commands in trusted workspaces.
+  JSON reports verification, touched paths, rollback, stop reason and per-run
+  usage. A stopped or failed task has a nonzero exit status and `ok: false`.
+- `orbit --worktree` creates a detached Git worktree from committed HEAD under
+  Orbit's home. Pending local edits stay in the original checkout. Review and
+  commit work there before using Git to remove it. This isolates files only.
+- `/progress` shows saved task state and plan. `/rules` lists instructions
+  selected for the current request. Orbit loads root guidance and the ancestor
+  directories of file paths named in the request, with nearer instructions last.
+  Within a directory, ORBIT.md takes precedence. Use `/skill-name` for a skill
+  defined in `.orbit/skills/name/SKILL.md` or `.agents/skills/name/SKILL.md`.
+- `orbit report` lists the last outcome, check status and usage of recent sessions.
+  `orbit eval <provider> 1` runs five live JSON editing tasks with independent
+  grading. It uses temporary directories and consumes provider credits. Use
+  1–10 trials. This is a small smoke benchmark.
+- `orbit browser http://localhost:3000 "button#save" "Saved"` checks desktop and
+  mobile views of an already running local app. The selector and expected text
+  are optional. Install Playwright and its Chromium browser in a trusted project.
+  Screenshots and traces in `.orbit-local/browser` can contain private page data.
+- `orbit --dictate` uses Windows desktop speech recognition for one request and
+  asks for confirmation before sending the transcript. It requires a microphone
+  and a compatible Windows speech language pack.
+- `code_intelligence` provides JS/TS references, definitions, calls, rename
+  previews and syntax diagnostics over local files (up to 2,500 files or 12 MB).
+  It uses an in-memory TypeScript project with no dependencies or project plugins.
+  `find_symbol` caches declarations in process. Full project type checking still
+  belongs in the project's verification commands.
+- When working on Orbit in VS Code, build first and use **Tasks → Run Task** to
+  ask about the active file or resume a session.
+
+Optional fields in the `agent` section of `~/.orbit/config.json` can limit a task
+and choose providers by request type. Replace provider IDs with your own.
+Enable routes only for providers authorized to receive the conversation.
+
+```json
+{
+  "agent": {
+    "taskBudget": { "requests": 24, "tokens": 150000, "durationMs": 900000 },
+    "routes": { "simple": "local", "reasoning": "codex", "debug": "codex", "vision": "openai" }
+  }
+}
+```
+
+Token budgets use estimates before dispatch, then reported usage. Add
+`"cost": 2, "currency": "USD"` under `taskBudget` to reserve against configured
+per-model prices. Missing or incompatible prices stop a cost-limited run.
+Estimates do not guarantee a billing ceiling. Retries, summarization, repairs,
+delegates and automatic continuations share the task budget. Explicit CLI
+provider or model selection disables routing for that invocation.
 
 ## Providers
 
@@ -1030,6 +1116,7 @@ reported without taking the turn down with it. The one exception is a `blocking`
 
 ```bash
 orbit mcp add fs npx -y @modelcontextprotocol/server-filesystem /path
+orbit mcp add-http docs https://example.org/mcp
 orbit mcp test fs      # start it, list its tools, shut it down
 ```
 
@@ -1249,8 +1336,10 @@ The development build is slower besides. Two things follow:
 
 - OCR for scanned PDFs is not bundled. Orbit reports when a PDF has no text layer
   instead of guessing at its contents.
-- MCP support is stdio transport only, and covers tools — not resources or
-  prompts.
+- MCP supports tool discovery and calls. Stdio defaults to the legacy handshake.
+  Set a server's `protocolVersion` to `2026-07-28` to use stateless stdio.
+  HTTP uses stateless JSON or SSE with HTTPS or local HTTP. Remote OAuth,
+  prompts and resources are outside this client.
 - `find_symbol` parses the languages it has a grammar for and falls back to a
   line scan for the rest. Every result says which it was, so a scan is never
   mistaken for a parse.
@@ -1259,9 +1348,8 @@ The development build is slower besides. Two things follow:
 - Checkpoints cover shell commands only inside a git work tree, since that is
   what makes capturing the whole tree cheap. In a plain directory, only the
   agent's own file tools are undoable.
-- Stale-write detection compares modification time and size. On filesystems with
-  one-second timestamp granularity (older HFS+), an external edit made in the
-  same second *and* of identical size would go unnoticed.
+- Stale-write detection checks timestamps, sizes and content digests for tracked
+  file reads. External edits during the write itself may still race.
 - The legacy Windows console (`conhost`) renders the ASCII fallback rather than
   the block wordmark. Windows Terminal shows the full mark.
 

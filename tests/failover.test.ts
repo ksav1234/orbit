@@ -59,6 +59,7 @@ describe('deciding whether to fail over', () => {
 interface FakeProvider {
   baseURL: string;
   requests: number;
+  budget?: number;
   close(): Promise<void>;
 }
 
@@ -66,7 +67,7 @@ interface FakeProvider {
 async function startProvider(
   behaviour: { status: number; body?: unknown } | { reply: string },
 ): Promise<FakeProvider> {
-  const state = { requests: 0 };
+  const state = { requests: 0, budget: 0 };
   const server = http.createServer((req, res) => {
     if ((req.url ?? '').endsWith('/models')) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -74,8 +75,11 @@ async function startProvider(
       return;
     }
     state.requests += 1;
-    req.on('data', () => {});
+    let request = '';
+    req.on('data', chunk => { request += chunk; });
     req.on('end', () => {
+      const parsed = JSON.parse(request);
+      state.budget = parsed.max_tokens ?? parsed.max_completion_tokens;
       if ('status' in behaviour) {
         res.writeHead(behaviour.status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(behaviour.body ?? { error: { message: 'nope' } }));
@@ -100,6 +104,7 @@ async function startProvider(
   const port = typeof address === 'object' && address ? address.port : 0;
   return {
     baseURL: `http://127.0.0.1:${port}/v1`,
+    get budget() { return state.budget; },
     get requests() {
       return state.requests;
     },
@@ -126,6 +131,7 @@ async function makeAgent(options: {
   chain: string[];
   triggers?: string[];
   returnToPrimary?: boolean;
+  fallbackWindow?: number;
 }) {
   const config = ConfigSchema.parse({
     agent: { maxRetries: 0, maxIterations: 4 },
@@ -148,6 +154,7 @@ async function makeAgent(options: {
         models: ['m'],
         headers: {},
         supportsTools: true,
+        contextWindow: label === 'Primary' ? undefined : options.fallbackWindow,
         supportsVision: false,
       },
       apiKey: 'sk-test-key-1234567890',
@@ -179,6 +186,15 @@ async function makeAgent(options: {
 }
 
 describe('failing over to another provider', () => {
+  it('resizes the first request to fit the backup context', async () => {
+    const primary = await startProvider({status: 402});
+    const backup = await startProvider({reply: 'ok'});
+    servers = [primary, backup];
+    const { agent } = await makeAgent({primary, fallbacks:{backup}, chain:['backup'], fallbackWindow: 12000});
+    expect((await agent.send('x'.repeat(12000))).reason).toBe('complete');
+    expect(backup.budget).toBeGreaterThan(0);
+    expect(backup.budget).toBeLessThan(8192);
+  });
   it('finishes the turn on the fallback when the primary is out of credit', async () => {
     const primary = await startProvider({
       status: 402,

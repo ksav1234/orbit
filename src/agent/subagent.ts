@@ -50,6 +50,7 @@ export const READ_ONLY_SUBAGENT_TOOLS = [
   'search_files',
   'find_files',
   'find_symbol',
+  'code_intelligence',
   'outline_file',
   'inspect_project',
   'project_structure',

@@ -1,6 +1,6 @@
 import type { Agent } from '../agent/agent.js';
 import type { AutoMode } from '../agent/autopilot.js';
-import type { AgentEvent } from '../agent/loop.js';
+import type { AgentEvent, TurnResult } from '../agent/loop.js';
 import type { PermissionManager, PermissionRequest } from '../permissions/manager.js';
 import { errorMessage, OrbitError } from '../util/errors.js';
 import { formatCount, oneLine } from '../util/format.js';
@@ -109,10 +109,14 @@ export async function runHeadless(options: HeadlessOptions): Promise<HeadlessRes
     }
   });
 
-  let turnReason = 'complete';
+  let turnReason: TurnResult['reason'] = 'error';
+  let details: Pick<TurnResult, 'verification' | 'rollback' | 'changedFiles'> = {};
+  const before = agent.usageTracker.sessionTotals();
   try {
     const result = await agent.send(options.prompt);
     turnReason = result.reason;
+    details = { verification: result.verification, rollback: result.rollback, changedFiles: result.changedFiles };
+    if (result.error) failure = result.error;
   } catch (error) {
     failure =
       error instanceof OrbitError
@@ -127,14 +131,21 @@ export async function runHeadless(options: HeadlessOptions): Promise<HeadlessRes
     permissions.setAutoApprover(null);
   }
 
-  const usage = agent.usageTracker.sessionTotals();
+  const totals = agent.usageTracker.sessionTotals();
+  const usage = { ...totals };
+  for (const key of Object.keys(totals) as Array<keyof typeof totals>) usage[key] -= before[key];
   const exitCode = failure ? 1 : turnReason === 'complete' ? 0 : 2;
 
+  if (details.rollback) {
+    const { status, restored, skipped } = details.rollback;
+    answer = `Verification failed. Rollback ${status}. Restored ${restored.length}, skipped ${skipped.length}.`;
+  }
   if (options.output === 'json') {
     print(
       JSON.stringify(
         {
-          ok: !failure,
+          ok: exitCode === 0,
+          ...details,
           reason: turnReason,
           answer,
           tools,
@@ -161,7 +172,10 @@ export async function runHeadless(options: HeadlessOptions): Promise<HeadlessRes
       printError(ui.error(failure.message));
       if (failure.detail) printError(ui.dim(`  ${failure.detail}`));
     } else {
-      if (answer) print(answer);
+      if (answer && !details.rollback) print(answer);
+      if (turnReason !== 'complete' && turnReason !== 'max-iterations') {
+        printError(ui.warn(`Task stopped (${turnReason}). ${notices.at(-1) ?? ''}`));
+      }
       if (options.verbose) {
         // Prompt/completion split and the thinking share, so a scripted run can
         // account for what a reasoning model actually cost.
@@ -189,10 +203,13 @@ export async function runHeadless(options: HeadlessOptions): Promise<HeadlessRes
   } else {
     emit({
       type: 'result',
-      ok: !failure,
+      ok: exitCode === 0,
+      ...details,
       reason: turnReason,
       answer,
-      usage: { totalTokens: usage.totalTokens },
+      session: agent.sessionRecord.id,
+      model: agent.model,
+      usage,
     });
   }
 

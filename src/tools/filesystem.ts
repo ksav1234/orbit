@@ -193,7 +193,7 @@ export const readFileTool: Tool = defineTool({
 
     // Remember what the agent saw, so a later write can detect an edit made
     // outside Orbit in the meantime.
-    context.fileTracker?.noteRead(resolved.absolute, stat.mtimeMs, stat.size);
+    context.fileTracker?.noteRead(resolved.absolute, stat.mtimeMs, stat.size, buffer);
 
     const numbered = slice
       .map((line, index) => `${String(start + index + 1).padStart(6)}\t${line}`)
@@ -291,7 +291,7 @@ export const writeFileTool: Tool = defineTool({
 
     await fs.mkdir(path.dirname(resolved.absolute), { recursive: true });
     await fs.writeFile(resolved.absolute, next, 'utf8');
-    await noteWritten(resolved.absolute, context);
+    await noteWritten(resolved.absolute, context, next);
 
     const diff = isNew ? null : unifiedDiff(resolved.relative, existing, args.content);
     const lines = normalizeEol(args.content).split('\n').length;
@@ -397,8 +397,9 @@ export const editFileTool: Tool = defineTool({
 
     await context.checkpoints?.capture(resolved.absolute, 'modified');
 
-    await fs.writeFile(resolved.absolute, restoreEol(existing, applied.text), 'utf8');
-    await noteWritten(resolved.absolute, context);
+    const written = restoreEol(existing, applied.text);
+    await fs.writeFile(resolved.absolute, written, 'utf8');
+    await noteWritten(resolved.absolute, context, written);
 
     const diff = unifiedDiff(resolved.relative, existing, applied.text);
     const summary = `${resolved.relative} (+${diff.added} −${diff.removed}${applied.count > 1 ? `, ${applied.count} occurrences` : ''})`;
@@ -628,10 +629,10 @@ async function checkFreshness(
 }
 
 /** Record the mtime Orbit just produced so its own write is not seen as stale. */
-async function noteWritten(absolute: string, context: ToolContext): Promise<void> {
+async function noteWritten(absolute: string, context: ToolContext, content: string): Promise<void> {
   if (!context.fileTracker) return;
   const stat = await statOrNull(absolute);
-  if (stat) context.fileTracker.noteWrite(absolute, stat.mtimeMs, stat.size);
+  if (stat) context.fileTracker.noteWrite(absolute, stat.mtimeMs, stat.size, content);
 }
 
 export async function readIfExists(

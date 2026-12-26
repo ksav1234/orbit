@@ -1,4 +1,5 @@
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import * as verification from '../src/agent/verify.js';
+import { vi, describe, expect, it, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Agent } from '../src/agent/agent.js';
@@ -27,6 +28,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   delete process.env.ORBIT_HOME;
   await server?.close();
   server = undefined;
@@ -274,6 +276,55 @@ const gate = (file: string): string =>
   `node -e "const fs=require('fs');process.exit(fs.existsSync('${file.replace(/\\/g, '/')}')?0:1)"`;
 
 describe('the agent checking its own work', () => {
+  it('discovers scripts created in this turn', async () => {
+    const { agent } = await makeAgent([
+      { toolCalls: [{ name: 'write_file', arguments: { path: 'package.json', content: '{"scripts":{"test":"node test.js"}}' } }] },
+      { text: 'scaffolded' },
+    ], {});
+    const checks = vi.spyOn(verification, 'runChecks').mockResolvedValue({
+      ran: true, passed: true, outcomes: [], signature: '',
+    });
+    const result = await agent.send('scaffold');
+    expect(checks.mock.calls[0]?.[0].checks).toContainEqual({label:'test', command:'npm run test'});
+    expect(result.verification?.status).toBe('passed');
+  });
+
+  it('retains failure status and rollback evidence after a repeated failure', async () => {
+    const { agent } = await makeAgent([
+      { toolCalls: [{ name: 'write_file', arguments: { path: 'broken.txt', content: 'x' } }] },
+      { text: 'done' }, { text: 'fixed' },
+    ], {commands:['mock test'], rollbackOnFailure:true});
+    vi.spyOn(verification, 'runChecks').mockResolvedValue({
+      ran: true, passed: false, outcomes: [{ check:{label:'test',command:'mock test'}, output:'failed',
+        passed:false, timedOut:false, durationMs:10 }], signature: 'same',
+    });
+    const result = await agent.send('test');
+    expect(result.reason).toBe('verification-failed');
+    expect(result.verification).toMatchObject({status:'failed',rounds:2});
+    expect(result.rollback).toMatchObject({status:'restored',restored:['broken.txt']});
+    await expect(fs.stat(path.join(workspace,'broken.txt'))).rejects.toThrow();
+  });
+
+  it('requires a usable check in strict mode', async () => {
+    const { agent } = await makeAgent([{ text: 'complete' }], { required: true });
+    expect(await agent.send('verify')).toMatchObject({ reason: 'verification-failed', verification: {status:'unavailable'} });
+  });
+
+  it('switches undo history and plans along with the session', async () => {
+    const { agent } = await makeAgent([{ toolCalls: [{ name: 'write_file', arguments: { path: 'a.txt', content: 'x' } }] },
+      { text: 'done' }], { enabled: false });
+    await agent.reset();
+    agent.planner.set([{ title: 'Step A', status: 'active' }]);
+    await agent.send('write a.txt');
+    const prior = agent.sessionRecord;
+    expect(agent.checkpoints?.latest()).toBeDefined();
+    await agent.reset();
+    expect(agent.checkpoints?.list()).toHaveLength(0);
+    expect(agent.planner.isEmpty).toBe(true);
+    await agent.adoptSession(prior);
+    expect(agent.checkpoints?.latest()?.files[0]?.path).toBe('a.txt');
+    expect(agent.planner.current[0]?.title).toBe('Step A');
+  });
   it('runs the checks and says so when they pass', async () => {
     const { agent, events } = await makeAgent(
       [

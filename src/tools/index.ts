@@ -1,6 +1,7 @@
 import { ToolRegistry, type Tool } from './registry.js';
 import { filesystemTools } from './filesystem.js';
 import { searchTools } from './search.js';
+import { semanticTool } from './semantic.js';
 import { symbolTools } from './symbols.js';
 import { terminalTools } from './terminal.js';
 import { backgroundTools } from './background.js';
@@ -29,7 +30,7 @@ export function buildToolRegistry(options: BuildRegistryOptions = {}): ToolRegis
   registry.registerAll(filesystemTools);
   registry.registerAll(searchTools);
   registry.registerAll(projectTools);
-  if (options.includeSymbols !== false) registry.registerAll(symbolTools);
+  if (options.includeSymbols !== false) registry.registerAll([...symbolTools, semanticTool]);
   if (options.includeShell !== false) {
     registry.registerAll(terminalTools);
     if (options.includeBackground !== false) registry.registerAll(backgroundTools);

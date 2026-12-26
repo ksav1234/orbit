@@ -18,7 +18,7 @@ export const PermissionPolicySchema = z.object({
 export type PermissionPolicy = z.infer<typeof PermissionPolicySchema>;
 
 /** Wire dialects Orbit knows how to speak. */
-export const ProviderKindSchema = z.enum(['openai-compatible', 'anthropic', 'gemini']);
+export const ProviderKindSchema = z.enum(['openai-compatible', 'anthropic', 'gemini', 'codex-cli', 'openai-responses']);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
 export const ProviderConfigSchema = z.object({
@@ -47,6 +47,17 @@ export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
 
 export const AgentConfigSchema = z.object({
   maxIterations: z.number().int().min(1).max(200).default(40),
+  routes: z.object({
+    simple: z.string().optional(), reasoning: z.string().optional(),
+    debug: z.string().optional(), vision: z.string().optional(),
+  }).optional(),
+  taskBudget: z.object({
+    requests: z.number().int().positive().optional(),
+    tokens: z.number().int().positive().optional(),
+    durationMs: z.number().int().positive().max(2147483647).optional(),
+    cost: z.number().positive().optional(),
+    currency: z.string().default('USD'),
+  }).optional(),
   temperature: z.number().min(0).max(2).default(0.2),
   maxTokens: z.number().int().positive().default(8192),
   /** Compact the conversation when this fraction of the window is used. */
@@ -182,8 +193,8 @@ export const McpServerSchema = z.object({
   env: z.record(z.string()).default({}),
   cwd: z.string().optional(),
   enabled: z.boolean().default(true),
-  /** Only stdio transport is implemented. */
-  transport: z.literal('stdio').default('stdio'),
+  transport: z.enum(['stdio', 'http']).default('stdio'),
+  protocolVersion: z.enum(['2024-11-05', '2026-07-28']).optional(),
   timeoutMs: z.number().int().positive().default(30_000),
 });
 export type McpServerConfig = z.infer<typeof McpServerSchema>;
@@ -420,6 +431,7 @@ export const VerifyConfigSchema = z.object({
   maxRounds: z.number().int().min(1).max(5).default(2),
   timeoutMs: z.number().int().positive().default(300_000),
   /** Skip verification entirely when the turn touched no files. */
+  required: z.boolean().default(false),
   onlyOnChange: z.boolean().default(true),
   /**
    * Undo the turn when the checks still fail after the last attempt.
@@ -475,6 +487,16 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     description: 'OpenAI platform models.',
     keyUrl: 'https://platform.openai.com/api-keys',
     models: ['gpt-5', 'gpt-5-mini', 'gpt-4.1', 'gpt-4o', 'gpt-4o-mini', 'o4-mini'],
+  },
+  {
+    id: 'openai-responses',
+    label: 'OpenAI Responses',
+    kind: 'openai-responses',
+    baseURL: 'https://api.openai.com/v1',
+    apiKeyEnv: 'OPENAI_API_KEY',
+    description: 'Responses API, billed to an OpenAI API key.',
+    keyUrl: 'https://platform.openai.com/api-keys',
+    models: ['gpt-5', 'gpt-5-mini', 'gpt-4.1'],
   },
   {
     id: 'openrouter',

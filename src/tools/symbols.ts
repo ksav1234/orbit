@@ -4,8 +4,9 @@ import { z } from 'zod';
 import { defineTool, toolError, toolOk, type Tool, type ToolContext } from './registry.js';
 import { walkFiles } from './search.js';
 import { looksBinary } from './filesystem.js';
+import { isSensitivePath } from '../permissions/sandbox.js';
 import { matchesGlob } from '../util/glob.js';
-import { isParsable, parseSymbols, parsingAvailable } from './treesitter.js';
+import { isParsable, parseSymbols } from './treesitter.js';
 import { pluralize, truncateWidth } from '../util/format.js';
 
 export type SymbolKind =
@@ -116,7 +117,8 @@ const EXTENSION_FAMILY: Record<string, keyof typeof PATTERNS> = {
   '.cs': 'csharp',
 };
 
-const MAX_FILES = 4_000;
+const MAX_FILES = 20_000;
+const indexCache = new Map<string, { stamp: string; parsed: boolean; hits: SymbolHit[] }>();
 const MAX_LINE_LENGTH = 400;
 
 export function extractSymbols(text: string, relativePath: string): SymbolHit[] {
@@ -170,13 +172,24 @@ async function buildIndex(
   for await (const file of walkFiles(context.sandbox.root, context)) {
     if (context.signal.aborted || files >= MAX_FILES) break;
 
+    if (isSensitivePath(file)) continue;
     const relative = path.relative(context.sandbox.root, file).split(path.sep).join('/');
     const extension = path.extname(relative).toLowerCase();
     if (!EXTENSION_FAMILY[extension] && !isParsable(relative)) continue;
     if (options.glob && !matchesGlob(relative, options.glob)) continue;
 
     let buffer: Buffer;
+    let stamp: string;
     try {
+      const stat = await fs.stat(file);
+      stamp = [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino, relative].join(':');
+      const cached = indexCache.get(file);
+      if (cached?.stamp === stamp) {
+        files++;
+        if (cached.parsed) parsed++;
+        symbols.push(...cached.hits);
+        continue;
+      }
       buffer = await fs.readFile(file);
     } catch {
       continue;
@@ -188,12 +201,11 @@ async function buildIndex(
 
     const text = buffer.toString('utf8');
     const exact = await parseSymbols(text, relative);
-    if (exact) {
-      parsed++;
-      symbols.push(...exact);
-    } else {
-      symbols.push(...extractSymbols(text, relative));
-    }
+    if (exact) parsed++;
+    const hits = exact ?? extractSymbols(text, relative);
+    if (indexCache.size >= MAX_FILES) indexCache.delete(indexCache.keys().next().value!);
+    indexCache.set(file, { stamp, hits, parsed: !!exact });
+    symbols.push(...hits);
   }
 
   return { symbols, files, parsed };
@@ -230,12 +242,12 @@ export const findSymbolTool: Tool = defineTool({
 
     // How the answer was arrived at, so a lexical result is not mistaken for a
     // parsed one.
-    const method =
+    const method = (files >= MAX_FILES ? 'partial index, file limit reached. Narrow with glob. ' : '') + (
       parsed === files
         ? 'parsed'
         : parsed === 0
           ? 'matched by pattern'
-          : `${parsed} of ${files} parsed, the rest matched by pattern`;
+          : `${parsed} of ${files} parsed, the rest matched by pattern`);
 
     const needle = args.name.toLowerCase();
     const matches = symbols

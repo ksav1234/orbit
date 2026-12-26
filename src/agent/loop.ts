@@ -1,3 +1,5 @@
+import { BudgetExceeded, type TaskBudget } from './budget.js';
+import { estimateMessagesTokens, estimateToolTokens } from '../context/tokenizer.js';
 import type { AgentConfig, ToolsConfig } from '../config/schema.js';
 import type { ContextManager } from '../context/manager.js';
 import type { CompactionEvent } from '../context/manager.js';
@@ -26,7 +28,7 @@ const log = createLogger('agent:loop');
 const TOOL_HARD_TIMEOUT_MS = 15 * 60_000;
 const PARALLEL_READ_LIMIT = 4;
 
-export type TurnEndReason = 'complete' | 'cancelled' | 'max-iterations' | 'error';
+export type TurnEndReason = 'complete' | 'cancelled' | 'max-iterations' | 'error' | 'truncated' | 'verification-failed' | 'budget-exhausted' | 'incomplete';
 
 export type AgentEvent =
   | { type: 'turn-start' }
@@ -56,6 +58,13 @@ export interface TurnResult {
   iterations: number;
   usage: Usage;
   error?: OrbitError;
+  verification?: {
+    status: 'disabled' | 'skipped' | 'unavailable' | 'passed' | 'failed' | 'cancelled';
+    rounds: number;
+    checks: Array<{ label: string; status: 'passed' | 'failed' | 'unavailable'; durationMs: number }>;
+  };
+  rollback?: { status: 'restored' | 'partial' | 'unavailable'; restored: string[]; skipped: Array<{ path: string; reason: string }> };
+  changedFiles?: string[];
 }
 
 /** Where the loop turns when the active provider will not answer. */
@@ -81,6 +90,7 @@ export interface AgentLoopDeps {
   registry: ToolRegistry;
   permissions: PermissionManager;
   config: AgentConfig;
+  budget?: TaskBudget;
   /** Adaptive token budgeting. Omit to use the configured limits as-is. */
   optimizer?: TokenOptimizer;
   /** Recent completion sizes, used to right-size the response budget. */
@@ -260,6 +270,11 @@ export class AgentLoop {
               type: 'notice',
               message: 'The response hit the model output limit and may be incomplete.',
             });
+            return this.finish('truncated', iterations);
+          }
+          if (response.finishReason === 'error' || response.finishReason === 'content_filter' || !text.trim()) {
+            emit({ type: 'notice', message: 'Provider stopped without a complete answer.' });
+            return this.finish('incomplete', iterations);
           }
           return this.finish('complete', iterations);
         }
@@ -288,6 +303,10 @@ export class AgentLoop {
       });
       return this.finish('max-iterations', iterations);
     } catch (error) {
+      if (error instanceof BudgetExceeded) {
+        emit({ type: 'notice', message: error.message });
+        return this.finish('budget-exhausted', iterations);
+      }
       if (isCancellation(error)) return this.finish('cancelled', iterations);
       const friendly = toFriendlyError(error, { provider: this.active.label });
       log.error('agent loop failed', { message: friendly.message, detail: friendly.detail });
@@ -327,7 +346,7 @@ export class AgentLoop {
       return null;
     }
 
-    const tools = this.nativeToolsAvailable() ? registry.definitions() : [];
+    const tools = registry.definitions();
     const budget = context.budget(tools);
 
     const decision = optimizer.decide({
@@ -364,14 +383,14 @@ export class AgentLoop {
     if (text.trim().length > 0) return false;
 
     // Room to actually grant more, or there is no point asking again.
-    const tools = this.nativeToolsAvailable() ? this.deps.registry.definitions() : [];
+    const tools = this.deps.registry.definitions();
     const budget = this.deps.context.budget(tools);
     return budget.available > this.responseBudget + 1_024;
   }
 
   private async maybeCompact(signal: AbortSignal, force = false): Promise<void> {
     const { context, config, registry, emit } = this.deps;
-    const tools = this.nativeToolsAvailable() ? registry.definitions() : [];
+    const tools = registry.definitions();
     const needed = force || context.needsCompaction(tools);
     if (!config.autoCompact || !needed) return;
 
@@ -407,6 +426,16 @@ export class AgentLoop {
         const from = this.active.label;
         this.active = next;
         this.deps.failover?.onSwitch(next, error.message);
+        this.forcedBudget = undefined;
+        this.outputLimitRetries = 0;
+        const decision = this.optimize();
+        await this.maybeCompact(signal, decision?.compactFirst ?? false);
+        this.optimize();
+        const budget = this.deps.context.budget(this.nativeToolsAvailable() ? this.deps.registry.definitions() : []);
+        const remaining = budget.window - budget.used - (this.nativeToolsAvailable() ? 0
+          : estimateToolTokens(this.deps.registry.definitions()));
+        if (remaining <= 0) throw new OrbitError('The conversation does not fit the fallback model.', { kind: 'provider' });
+        this.responseBudget = Math.min(this.responseBudget, remaining);
         this.deps.emit({
           type: 'failover',
           from,
@@ -431,7 +460,6 @@ export class AgentLoop {
         const idleMs = config.requestTimeoutMs;
         const attempt = new AbortController();
         const onAbort = () => attempt.abort();
-        signal.addEventListener('abort', onAbort, { once: true });
         let stalled = false;
         let waitedMs = idleMs;
         let timer: NodeJS.Timeout | undefined;
@@ -448,12 +476,25 @@ export class AgentLoop {
           }, waitedMs);
         };
 
+        const messages = useNativeTools ? context.messages() : toProtocolHistory(context.messages());
+        const tools = registry.definitions();
+        if (!useNativeTools && tools.length) {
+          const first = messages[0];
+          const schemas = 'Orbit tool schemas: ' + JSON.stringify(tools);
+          if (first?.role === 'system' && typeof first.content === 'string') {
+            messages[0] = { ...first, content: first.content + '\n' + schemas };
+          } else messages.unshift({ role: 'system', content: schemas });
+        }
+        const reservation = this.deps.budget?.reserve(provider.id, model,
+          estimateMessagesTokens(messages) + (useNativeTools ? estimateToolTokens(tools) : 0), this.responseBudget);
+        if (reservation) this.responseBudget = reservation.output;
+        signal.addEventListener('abort', onAbort, { once: true });
         let final: ChatResponse | null = null;
         try {
           arm(true);
           const events = provider.stream({
             model,
-            messages: useNativeTools ? context.messages() : toProtocolHistory(context.messages()),
+            messages,
             tools: useNativeTools ? registry.definitions() : undefined,
             temperature: config.temperature,
             maxTokens: this.responseBudget,
@@ -492,6 +533,7 @@ export class AgentLoop {
             retryable: true,
           });
         }
+        reservation?.settle(final.usage);
         return final;
       },
       {
@@ -743,11 +785,11 @@ export class AgentLoop {
 
     // Execute in the order the model requested, so tool results line up with
     // the calls. Only consecutive read-only calls are parallelised.
-    // `task` is read-only from the parent's view, but a sub-agent can raise
-    // permission prompts of its own, and the UI shows only one at a time.
+    // Read-only investigations may share a batch. Delegates with edit access run serially.
     const batches = groupConsecutive(
       prepared,
-      (item) => item.readOnly && !item.failure && item.call.name !== 'task',
+      (item) => item.readOnly && !item.failure && (item.call.name !== 'task' ||
+        (item.args as { scope?: string })?.scope === 'read-only'),
     );
 
     // Images produced by tools are collected and attached *after* every tool
@@ -763,7 +805,7 @@ export class AgentLoop {
         batch.length > 1 &&
         batch[0]!.readOnly &&
         !batch[0]!.failure &&
-        batch[0]!.call.name !== 'task';
+        (batch[0]!.call.name !== 'task' || (batch[0]!.args as { scope?: string })?.scope === 'read-only');
 
       const collect = (parts: ContentPart[] | undefined, names: string[]): void => {
         if (!parts?.length) return;

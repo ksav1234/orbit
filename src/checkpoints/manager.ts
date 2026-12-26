@@ -121,6 +121,12 @@ export class CheckpointManager {
     return path.join(this.dir, `${this.sessionId}.json`);
   }
 
+  async forSession(sessionId: string): Promise<CheckpointManager> {
+    const manager = new CheckpointManager({ sessionId, config: this.config, workspaceRoot: this.workspaceRoot });
+    await manager.load();
+    return manager;
+  }
+
   async load(): Promise<void> {
     if (this.loaded) return;
     this.loaded = true;
